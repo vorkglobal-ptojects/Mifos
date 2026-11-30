@@ -236,7 +236,7 @@ export async function POST(req: Request) {
           if (item_id) {
             const { data: pawnMatch } = await adminSupabase
               .from('pawns')
-              .select('id, client_id, phone, client_name, customer_name, bill_no, branch_id')
+              .select('id, client_id, bill_no, branch_id, client:clients(id, phone, first_name, last_name, national_id)')
               .eq('id', item_id)
               .maybeSingle();
             if (pawnMatch) {
@@ -249,7 +249,7 @@ export async function POST(req: Request) {
             const branchTerms = getBranchSearchTerms(cleanBranch);
             const { data: candidatePawns } = await adminSupabase
               .from('pawns')
-              .select('id, client_id, phone, client_name, customer_name, bill_no, branch_id')
+              .select('id, client_id, bill_no, branch_id, client:clients(id, phone, first_name, last_name, national_id)')
               .in('branch_id', branchTerms)
               .ilike('bill_no', `%${cleanBill}%`)
               .limit(20);
@@ -259,16 +259,45 @@ export async function POST(req: Request) {
             if (matchedPawn?.client_id) clientId = matchedPawn.client_id;
           }
 
-          // 1. Transaction log
-          await adminSupabase.from('transaction').insert([{
-            id: crypto.randomUUID(),
-            client_id: clientId,
-            type: 'INTEREST_PAYMENT',
-            amount: numericValue,
-            description: `Pawn Interest Payment: Bill #${payload.bill_no} (${cleanBranch})`,
-            branch_id: cleanBranch,
-            timestamp: new Date().toISOString()
-          }]);
+          // Fallback: If no client_id from pawn, attempt lookup from stock_customers / clients by branch & bill
+          if (!clientId && cleanBranch) {
+            try {
+              const branchTerms = getBranchSearchTerms(cleanBranch);
+              const { data: scList } = await adminSupabase
+                .from('stock_customers')
+                .select('nic, branch_id, bill_numbers')
+                .in('branch_id', branchTerms)
+                .limit(200);
+              const foundSc = (scList || []).find((sc: any) => {
+                const bStr = String(sc.bill_numbers || '');
+                return bStr.split(',').some((b: string) => isSameNumericBill(b.trim(), payload.bill_no));
+              });
+              if (foundSc?.nic) {
+                const { data: matchedClient } = await adminSupabase
+                  .from('clients')
+                  .select('id')
+                  .eq('national_id', foundSc.nic)
+                  .in('branch_id', branchTerms)
+                  .maybeSingle();
+                if (matchedClient?.id) clientId = matchedClient.id;
+              }
+            } catch (scLookupErr) {
+              console.warn('[Non-fatal client fallback lookup error]:', scLookupErr);
+            }
+          }
+
+          // 1. Transaction log (only if clientId exists, since client_id has NOT NULL constraint)
+          if (clientId) {
+            await adminSupabase.from('transaction').insert([{
+              id: crypto.randomUUID(),
+              client_id: clientId,
+              type: 'INTEREST_PAYMENT',
+              amount: numericValue,
+              description: `Pawn Interest Payment: Bill #${payload.bill_no} (${cleanBranch})`,
+              branch_id: cleanBranch,
+              timestamp: new Date().toISOString()
+            }]);
+          }
 
           // 2. Balanced Double-Entry Journal Entry
           const jeId = `JE-AUTO-INT-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
@@ -320,16 +349,18 @@ export async function POST(req: Request) {
               const branchTerms = getBranchSearchTerms(cleanBranch);
               const { data: scRows } = await adminSupabase
                 .from('stock_customers')
-                .select('name, phone, branch_id, bill_numbers')
+                .select('name, tp, branch_id, bill_numbers')
                 .in('branch_id', branchTerms)
                 .limit(500);
               const matchedSc = (scRows || []).find((sc: any) => {
                 if (normalizeBranchId(sc.branch_id) !== cleanBranch) return false;
-                const bills = Array.isArray(sc.bill_numbers) ? sc.bill_numbers : [];
+                const bills = typeof sc.bill_numbers === 'string'
+                  ? sc.bill_numbers.split(',').map((b: string) => b.trim())
+                  : (Array.isArray(sc.bill_numbers) ? sc.bill_numbers : []);
                 return bills.some((b: any) => isSameNumericBill(String(b), payload.bill_no));
               });
-              if (matchedSc?.phone) {
-                contactPhone = String(matchedSc.phone).trim();
+              if (matchedSc?.tp) {
+                contactPhone = String(matchedSc.tp).trim();
                 if (matchedSc.name) contactName = String(matchedSc.name).trim();
               }
             }
