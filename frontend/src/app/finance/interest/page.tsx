@@ -176,14 +176,25 @@ export default function InterestPaymentPage() {
               const isDummy = !nicKey || ['0', '-', 'N/A', 'NA', 'NONE', 'NULL'].includes(nicKey);
               const scopedKey = `${brKey}::${nicKey}`;
               if (!isDummy && seenKeys.has(scopedKey)) {
-                // Attach linked bills to existing same-branch client record if missing
+                // Attach and merge linked bills into existing same-branch client record
                 const existing = combined.find(c => {
                   const cNic = String(c.national_id || c.nationalId || c.nic || '').trim().toUpperCase();
                   const cBr = String(c.branch_id || c.branchId || '').trim().toUpperCase();
                   return cNic === nicKey && cBr === brKey;
                 });
-                if (existing && (sc.bills || sc.bill_numbers) && !existing.bills) {
-                  existing.bills = sc.bills || sc.bill_numbers;
+                if (existing) {
+                  const incomingBills = sc.bills || sc.bill_numbers || '';
+                  if (incomingBills) {
+                    const currentList = (existing.bills || '')
+                      .split(',')
+                      .map((b: string) => b.trim())
+                      .filter(Boolean);
+                    const incomingList = incomingBills
+                      .split(',')
+                      .map((b: string) => b.trim())
+                      .filter(Boolean);
+                    existing.bills = Array.from(new Set([...currentList, ...incomingList])).join(', ');
+                  }
                 }
                 continue;
               }
