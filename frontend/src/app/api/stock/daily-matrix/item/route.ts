@@ -38,6 +38,23 @@ export async function PUT(req: Request) {
     let updateResult: any;
 
     if (category === 'INTEREST') {
+      const { data: existingInterest } = await adminSupabase
+        .from('stock_interests')
+        .select('id, branch')
+        .eq('id', id)
+        .maybeSingle();
+
+      if (!existingInterest) {
+        return NextResponse.json({ error: 'Interest entry not found' }, { status: 404 });
+      }
+      const existingInterestBranch = normalizeBranchId(existingInterest.branch || '');
+      if (!isGlobal && existingInterestBranch !== sessionBranch) {
+        return NextResponse.json({ error: 'Forbidden. Cross-branch modification denied.' }, { status: 403 });
+      }
+      if (!isGlobal) {
+        targetBranch = sessionBranch;
+      }
+
       const { data, error } = await adminSupabase
         .from('stock_interests')
         .update({
@@ -170,8 +187,23 @@ export async function DELETE(req: Request) {
     const isGlobal = session.role === 'ADMIN' || sessionBranch === 'HQ';
 
     if (category === 'INTEREST') {
+      const { data: existingInterest } = await adminSupabase
+        .from('stock_interests')
+        .select('id, branch')
+        .eq('id', id)
+        .maybeSingle();
+
+      if (existingInterest && !isGlobal && normalizeBranchId(existingInterest.branch || '') !== sessionBranch) {
+        return NextResponse.json({ error: 'Forbidden. Cross-branch deletion denied.' }, { status: 403 });
+      }
+
       const { error } = await adminSupabase.from('stock_interests').delete().eq('id', id);
       if (error) throw error;
+      await adminSupabase
+        .from('audit_logs')
+        .delete()
+        .eq('action', 'RECORD_STOCK_INTEREST')
+        .eq('details->>id', id);
     } else if (category === 'FS' || category === 'RECEIPT') {
       const { data: existingTx } = await adminSupabase
         .from('daily_ledger_transactions')

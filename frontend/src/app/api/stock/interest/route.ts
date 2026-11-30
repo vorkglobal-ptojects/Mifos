@@ -19,36 +19,61 @@ export async function GET(req: Request) {
     const branch = searchParams.get('branch');
     const itemId = searchParams.get('item_id');
 
+    const userBranch = session.branchId ? normalizeBranchId(session.branchId) : '';
+    const isHead = session.role === 'ADMIN' || session.role === 'AUDITOR' || userBranch === 'HQ' || userBranch === 'ALL' || !userBranch;
+    const requestedBranch = branch && branch.trim().toUpperCase() !== 'ALL' && branch.trim().toUpperCase() !== 'OLD'
+      ? normalizeBranchId(branch)
+      : '';
+    const scopedBranch = !isHead ? userBranch : requestedBranch;
+    const branchTerms = scopedBranch ? getBranchSearchTerms(scopedBranch) : null;
+    const cleanBillParam = billNo ? stripBranchPrefix(billNo).trim() : '';
+
     let records: any[] = [];
     let supabaseFailed = false;
 
     if (adminSupabase) {
       try {
-        let query = adminSupabase
-          .from('stock_interests')
-          .select('*')
-          .order('created_at', { ascending: false });
+        let page = 0;
+        const pageSize = 1000;
+        while (true) {
+          let query = adminSupabase
+            .from('stock_interests')
+            .select('*')
+            .order('date', { ascending: false })
+            .order('created_at', { ascending: false })
+            .range(page * pageSize, (page + 1) * pageSize - 1);
 
-        if (billNo) {
-          query = query.eq('bill_no', billNo);
-        }
-        if (branch && branch.toUpperCase() !== 'ALL') {
-          query = query.eq('branch', branch.toUpperCase());
-        }
+          if (cleanBillParam) {
+            const rawBill = billNo!.trim();
+            if (rawBill !== cleanBillParam) {
+              query = query.in('bill_no', [rawBill, cleanBillParam]);
+            } else {
+              query = query.eq('bill_no', cleanBillParam);
+            }
+          }
+          if (itemId) {
+            query = query.eq('item_id', itemId);
+          }
+          if (branchTerms) {
+            query = query.in('branch', branchTerms);
+          }
 
-        const { data, error } = await query;
-
-        if (!error && data && data.length > 0) {
-          records = data;
-        } else {
-          supabaseFailed = true;
+          const { data, error } = await query;
+          if (error) {
+            supabaseFailed = true;
+            break;
+          }
+          if (!data || data.length === 0) break;
+          records.push(...data);
+          if (data.length < pageSize) break;
+          page++;
         }
       } catch (e) {
         supabaseFailed = true;
       }
 
-      // Cloud Fallback: If stock_interests table is missing or empty, fetch from audit_logs
-      if (supabaseFailed || records.length === 0) {
+      // Cloud Fallback ONLY if querying stock_interests errored (never resurrect deleted rows when table query succeeded cleanly)
+      if (supabaseFailed) {
         try {
           let auditQuery = adminSupabase
             .from('audit_logs')
@@ -56,15 +81,17 @@ export async function GET(req: Request) {
             .eq('action', 'RECORD_STOCK_INTEREST')
             .order('created_at', { ascending: false });
 
-          if (branch && branch.toUpperCase() !== 'ALL') {
-            auditQuery = auditQuery.ilike('branch_id', branch.toUpperCase());
+          if (branchTerms) {
+            auditQuery = auditQuery.in('branch_id', branchTerms);
           }
 
           const { data: auditData } = await auditQuery;
           if (auditData && Array.isArray(auditData) && auditData.length > 0) {
             let extracted = auditData.map((a: any) => a.details).filter(Boolean);
-            if (billNo) {
-              extracted = extracted.filter((r: any) => (r.bill_no || '').trim().toUpperCase() === billNo.trim().toUpperCase());
+            if (cleanBillParam) {
+              extracted = extracted.filter((r: any) =>
+                stripBranchPrefix(r.bill_no || '').trim().toUpperCase() === cleanBillParam.toUpperCase()
+              );
             }
             if (itemId) {
               extracted = extracted.filter((r: any) => !r.item_id || r.item_id === itemId);
@@ -110,16 +137,20 @@ export async function POST(req: Request) {
     const body = await req.json();
     const { bill_no, item_id, date, interest_value, branch, notes } = body;
 
-    if (!bill_no || !date || interest_value === undefined || interest_value === null || !branch) {
+    const effectiveDate = String(date || getSriLankaDate()).trim();
+    if (!bill_no || !effectiveDate || interest_value === undefined || interest_value === null || !branch) {
       return NextResponse.json({ error: 'Missing required fields: bill_no, date, interest_value, branch' }, { status: 400 });
     }
 
     const numericValue = parseFloat(interest_value);
-    if (isNaN(numericValue)) {
+    if (isNaN(numericValue) || numericValue <= 0) {
       return NextResponse.json({ error: 'Invalid interest_value' }, { status: 400 });
     }
 
-    const cleanBranch = normalizeBranchId(branch.trim().toUpperCase());
+    const cleanBranch = normalizeBranchId(String(branch).trim().toUpperCase());
+    if (!cleanBranch || cleanBranch === 'ALL' || cleanBranch === 'OLD') {
+      return NextResponse.json({ error: 'Please select a valid branch before recording stock interest.' }, { status: 400 });
+    }
     const userBranch = session.branchId ? normalizeBranchId(session.branchId) : '';
     const isHead = session.role === 'ADMIN' || userBranch === 'HQ' || userBranch === 'ALL' || !userBranch;
     if (!isHead && userBranch !== cleanBranch) {
@@ -127,11 +158,12 @@ export async function POST(req: Request) {
         error: `Forbidden. You can only record stock interest for branch (${userBranch}).`
       }, { status: 403 });
     }
+    const cleanBillNo = stripBranchPrefix(String(bill_no)).trim() || String(bill_no).trim();
     const id = 'si_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
     const payload: any = {
       id: id,
-      bill_no: bill_no.trim(),
-      date: date,
+      bill_no: cleanBillNo,
+      date: effectiveDate,
       interest_value: numericValue,
       branch: cleanBranch,
       notes: notes || '',
@@ -149,14 +181,16 @@ export async function POST(req: Request) {
     if (adminSupabase) {
       try {
         // Prevent duplicate interest entries during offline tablet auto-sync
+        const branchTerms = getBranchSearchTerms(cleanBranch);
         const { data: existingRecords } = await adminSupabase
           .from('stock_interests')
           .select('*')
-          .eq('bill_no', bill_no.trim())
-          .eq('date', date)
-          .eq('branch', cleanBranch);
+          .eq('date', effectiveDate)
+          .in('branch', branchTerms);
 
-        const dup = (existingRecords || []).find((r: any) => 
+        const normCleanBill = cleanBillNo.toUpperCase().replace(/\s+/g, ' ');
+        const dup = (existingRecords || []).find((r: any) =>
+          stripBranchPrefix(r.bill_no || '').trim().toUpperCase().replace(/\s+/g, ' ') === normCleanBill &&
           parseFloat(r.interest_value) === numericValue
         );
 
@@ -371,20 +405,24 @@ export async function DELETE(req: Request) {
       }, { status: 403 });
     }
 
+    let deletedBranch = 'ALL';
+    let deletedDate: string | undefined = undefined;
     if (adminSupabase) {
       const userBranch = session.branchId ? normalizeBranchId(session.branchId) : '';
       const isHead = session.role === 'ADMIN' || userBranch === 'HQ' || userBranch === 'ALL' || !userBranch;
-      if (!isHead) {
-        const { data: targetRow } = await adminSupabase
-          .from('stock_interests')
-          .select('id, branch')
-          .eq('id', id)
-          .maybeSingle();
-        if (targetRow?.branch && normalizeBranchId(targetRow.branch) !== userBranch) {
-          return NextResponse.json({
-            error: `Forbidden. You cannot delete interest records belonging to branch (${targetRow.branch}).`
-          }, { status: 403 });
-        }
+      const { data: targetRow } = await adminSupabase
+        .from('stock_interests')
+        .select('id, branch, date')
+        .eq('id', id)
+        .maybeSingle();
+      if (targetRow?.branch) {
+        deletedBranch = normalizeBranchId(targetRow.branch);
+        deletedDate = targetRow.date || undefined;
+      }
+      if (!isHead && targetRow?.branch && deletedBranch !== userBranch) {
+        return NextResponse.json({
+          error: `Forbidden. You cannot delete interest records belonging to branch (${targetRow.branch}).`
+        }, { status: 403 });
       }
 
       try {
@@ -406,7 +444,7 @@ export async function DELETE(req: Request) {
 
     // Invalidate Redis inventory cache
     try {
-      await invalidateBranchInventoryCache('ALL');
+      await invalidateBranchInventoryCache(deletedBranch, deletedDate);
     } catch (cErr) {
       console.warn('[Cache Invalidation Warning]:', cErr);
     }

@@ -33,6 +33,7 @@ import { toast } from 'sonner';
 import { WebBluetoothTransport } from '@/lib/bluetooth/WebBluetoothTransport';
 import { EscPosAdapter } from '@/lib/bluetooth/EscPosAdapter';
 import { getAuthHeaders } from '@/lib/getAuthHeaders';
+import { fetchWithAuthRefresh } from '@/lib/auth-fetch';
 
 interface ClientItem {
   id: string;
@@ -374,9 +375,8 @@ export default function InterestPaymentPage() {
   const loadInterestHistory = async (billNo: string) => {
     setIsLoadingHistory(true);
     try {
-      const res = await fetch(`/api/stock/interest?bill_no=${encodeURIComponent(billNo)}`, {
-        cache: 'no-store',
-        headers: getAuthHeaders()
+      const res = await fetchWithAuthRefresh(`/api/stock/interest?bill_no=${encodeURIComponent(billNo)}`, {
+        cache: 'no-store'
       });
       if (res.ok) {
         const json = await res.json();
@@ -483,9 +483,9 @@ export default function InterestPaymentPage() {
         notes: `${paymentNotes || 'Pawn Interest Payment'} [Mode: ${paymentMode}] [Cashier: ${cashierName}]`
       };
 
-      const res = await fetch('/api/stock/interest', {
+      const res = await fetchWithAuthRefresh('/api/stock/interest', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
 

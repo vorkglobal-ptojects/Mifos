@@ -265,6 +265,11 @@ export async function applyApprovedChange(ticket: ChangeRequestTicket, reviewer:
     if (action_type === 'DELETE' || action_type === 'VOID_INTEREST') {
       const { error: intDelErr } = await adminSupabase.from('stock_interests').delete().eq('id', entity_id);
       if (intDelErr) throw new Error(intDelErr.message || 'Failed to delete interest record');
+      await adminSupabase
+        .from('audit_logs')
+        .delete()
+        .eq('action', 'RECORD_STOCK_INTEREST')
+        .eq('details->>id', entity_id);
       await invalidateBranchInventoryCache(sourceBranch);
     } else if (action_type === 'UPDATE') {
       const interestVal = parseFiniteNumber(proposed_data?.interest_value ?? proposed_data?.amount);

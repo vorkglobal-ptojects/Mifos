@@ -169,17 +169,30 @@ export async function GET(request: Request) {
       }
     });
 
-    // 3. Fetch Stock Interests
-    let interestQuery = adminSupabase
-      .from('stock_interests')
-      .select('*')
-      .order('date', { ascending: false });
+    // 3. Fetch Stock Interests (paginated + branch-alias safe)
+    const interestBranchTerms =
+      branchParam !== 'ALL' && branchParam.trim() !== ''
+        ? getBranchSearchTerms(branchParam)
+        : null;
+    const interests: any[] = [];
+    let intPage = 0;
+    const intPageSize = 1000;
+    while (true) {
+      let interestQuery = adminSupabase
+        .from('stock_interests')
+        .select('*')
+        .order('date', { ascending: false })
+        .range(intPage * intPageSize, (intPage + 1) * intPageSize - 1);
 
-    if (branchParam !== 'ALL' && branchParam.trim() !== '') {
-      interestQuery = interestQuery.eq('branch', branchParam.toUpperCase());
+      if (interestBranchTerms) {
+        interestQuery = interestQuery.in('branch', interestBranchTerms);
+      }
+      const { data: interestData, error: intErr } = await interestQuery;
+      if (intErr || !interestData || interestData.length === 0) break;
+      interests.push(...interestData);
+      if (interestData.length < intPageSize) break;
+      intPage++;
     }
-    const { data: interestData } = await interestQuery;
-    const interests = interestData || [];
 
     // Group interests by branch + numeric bill
     const interestsByBillMap: Record<string, any[]> = {};
