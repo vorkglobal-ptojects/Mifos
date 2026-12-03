@@ -79,22 +79,38 @@ export async function GET(request: Request) {
     const isHead = session.role === 'ADMIN' || userBranch === 'HQ' || userBranch === 'ALL' || !userBranch;
     const branchParam = isHead ? (searchParams.get('branch') || 'ALL') : userBranch;
 
-    // Mode: Return only items explicitly marked as Forfeited ('F/S') in stock_items
+    // Mode: Return only items explicitly marked as Forfeited ('F/S') in stock_items (Admin-only)
     if (modeParam === 'fs_marked') {
+      if (session.role !== 'ADMIN') {
+        return NextResponse.json({
+          error: 'Access Denied: Only Administrators can view F/S Marked & Sold history.'
+        }, { status: 403 });
+      }
+      const dateFromParam = (searchParams.get('dateFrom') || '').trim();
+      const dateToParam = (searchParams.get('dateTo') || '').trim();
+      const fsSearch = (searchParams.get('search') || '').trim().toLowerCase();
+
       let fsMarked: any[] = [];
       let mPage = 0;
       const mSize = 1000;
       while (true) {
         let mq = adminSupabase
           .from('stock_items')
-          .select('id, bill_no, branch_id, date, item_type, weight, status, withdrawal_reason, withdrawal_date, created_at')
+          .select('id, bill_no, branch_id, date, item_type, weight, price, status, withdrawal_reason, withdrawal_date, withdrawal_notes, created_at')
           .eq('withdrawal_reason', 'F/S')
+          .order('withdrawal_date', { ascending: false, nullsFirst: false })
           .order('branch_id', { ascending: true })
           .order('date', { ascending: true })
           .range(mPage * mSize, (mPage + 1) * mSize - 1);
 
         if (branchParam !== 'ALL' && branchParam.trim() !== '') {
           mq = mq.in('branch_id', getBranchSearchTerms(branchParam));
+        }
+        if (dateFromParam) {
+          mq = mq.gte('withdrawal_date', dateFromParam);
+        }
+        if (dateToParam) {
+          mq = mq.lte('withdrawal_date', dateToParam);
         }
 
         const { data, error } = await mq;
@@ -107,10 +123,27 @@ export async function GET(request: Request) {
           break;
         }
       }
+
+      const filteredFsMarked = fsSearch
+        ? fsMarked.filter((it) =>
+            `${it.bill_no || ''} ${it.item_type || ''} ${it.branch_id || ''}`
+              .toLowerCase()
+              .includes(fsSearch)
+          )
+        : fsMarked;
+
+      const totalWeightMg = filteredFsMarked.reduce((sum, it) => sum + (Number(it.weight) || 0), 0);
+      const totalValue = filteredFsMarked.reduce((sum, it) => sum + (Number(it.price) || 0), 0);
+
       return NextResponse.json({
         success: true,
-        count: fsMarked.length,
-        items: fsMarked
+        count: filteredFsMarked.length,
+        summary: {
+          total_count: filteredFsMarked.length,
+          total_weight_mg: totalWeightMg,
+          total_value: totalValue
+        },
+        items: filteredFsMarked
       });
     }
 

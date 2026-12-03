@@ -58,13 +58,27 @@ export default function ForfeitureManagementPage() {
   const [actionLoading, setActionLoading] = useState(false);
 
   // Tab & Letter Printing states
-  const [activeTab, setActiveTab] = useState<'items' | 'letters'>('items');
+  const [activeTab, setActiveTab] = useState<'items' | 'letters' | 'fs_marked'>('items');
   const [letterSendingDate, setLetterSendingDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
   const [letterFsDateOverride, setLetterFsDateOverride] = useState<string>('');
   const [includeBackPage, setIncludeBackPage] = useState<boolean>(true);
-  const [printMode, setPrintMode] = useState<'report' | 'letters'>('report');
+  const [printMode, setPrintMode] = useState<'report' | 'letters' | 'fs_marked'>('report');
   const [letterTargetIds, setLetterTargetIds] = useState<string[]>([]);
   const [previewLetterItem, setPreviewLetterItem] = useState<any | null>(null);
+
+  // F/S Marked & Sold Tab states (Admin only)
+  const [fsMarkedItems, setFsMarkedItems] = useState<any[]>([]);
+  const [fsMarkedSummary, setFsMarkedSummary] = useState<{ total_count: number; total_weight_mg: number; total_value: number }>({
+    total_count: 0,
+    total_weight_mg: 0,
+    total_value: 0,
+  });
+  const [fsMarkedLoading, setFsMarkedLoading] = useState<boolean>(false);
+  const [fsMarkedDateFrom, setFsMarkedDateFrom] = useState<string>('');
+  const [fsMarkedDateTo, setFsMarkedDateTo] = useState<string>('');
+  const [restoreModalItem, setRestoreModalItem] = useState<any | null>(null);
+  const [restoreNotes, setRestoreNotes] = useState<string>('');
+  const [restoreLoading, setRestoreLoading] = useState<boolean>(false);
 
   // Verify Role on Mount (Admin, Manager, Teller)
   useEffect(() => {
@@ -146,7 +160,11 @@ export default function ForfeitureManagementPage() {
   // Handle Search on Enter or filter change
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    loadData();
+    if (activeTab === 'fs_marked') {
+      loadFsMarkedItems();
+    } else {
+      loadData();
+    }
   };
 
   // Filtered Items for Display
@@ -640,6 +658,95 @@ Please settle immediately to avoid collateral forfeiture/auction.
     return items.filter(it => idSet.has(it.id));
   }, [items, letterTargetIds]);
 
+  const loadFsMarkedItems = async () => {
+    if (!isAdmin) return;
+    setFsMarkedLoading(true);
+    try {
+      const params = new URLSearchParams({ mode: 'fs_marked' });
+      if (filterBranch !== 'ALL') params.set('branch', filterBranch);
+      if (fsMarkedDateFrom) params.set('dateFrom', fsMarkedDateFrom);
+      if (fsMarkedDateTo) params.set('dateTo', fsMarkedDateTo);
+      if (searchQuery.trim()) params.set('search', searchQuery.trim());
+
+      const res = await fetch(`/api/stock/forfeiture?${params.toString()}`, { headers: getAuthHeaders() });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to load F/S marked items');
+      }
+      setFsMarkedItems(data.items || []);
+      setFsMarkedSummary(data.summary || { total_count: (data.items || []).length, total_weight_mg: 0, total_value: 0 });
+    } catch (err: any) {
+      toast.error(err.message || 'Could not load F/S marked items');
+    } finally {
+      setFsMarkedLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (authChecked && isAdmin && activeTab === 'fs_marked') {
+      loadFsMarkedItems();
+    }
+  }, [authChecked, isAdmin, activeTab, filterBranch, fsMarkedDateFrom, fsMarkedDateTo]);
+
+  const handlePrintFsMarkedPdf = () => {
+    if (fsMarkedItems.length === 0) {
+      toast.error('No F/S marked items to print.');
+      return;
+    }
+    setPrintMode('fs_marked');
+    setTimeout(() => {
+      window.print();
+    }, 120);
+  };
+
+  const fsMarkedBranchGroups = useMemo(() => {
+    const groups: Record<string, any[]> = {};
+    fsMarkedItems.forEach((it) => {
+      const b = String(it.branch_id || 'HQ').toUpperCase().trim() || 'HQ';
+      if (!groups[b]) groups[b] = [];
+      groups[b].push(it);
+    });
+    return Object.keys(groups)
+      .sort()
+      .map((bKey) => {
+        const list = groups[bKey];
+        return {
+          branchId: bKey,
+          items: list,
+          totalWeightMg: list.reduce((s, it) => s + (Number(it.weight) || 0), 0),
+          totalValue: list.reduce((s, it) => s + (Number(it.price) || 0), 0),
+        };
+      });
+  }, [fsMarkedItems]);
+
+  const handleConfirmRestoreFsItem = async () => {
+    if (!restoreModalItem) return;
+    setRestoreLoading(true);
+    try {
+      const res = await fetch('/api/stock/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        body: JSON.stringify({
+          id: restoreModalItem.id,
+          notes: restoreNotes.trim() || 'Restored from F/S Marked & Sold tab (marked F/S by mistake)',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to restore item to Active');
+      }
+      toast.success(`Bill ${restoreModalItem.bill_no} (${restoreModalItem.branch_id}) restored to Active stock ✓`);
+      setRestoreModalItem(null);
+      setRestoreNotes('');
+      loadFsMarkedItems();
+      loadData(true);
+    } catch (err: any) {
+      toast.error(err.message || 'Error restoring item');
+    } finally {
+      setRestoreLoading(false);
+    }
+  };
+
   const selectedWithPhoneCount = useMemo(() => {
     return items.filter(it => selectedIds.includes(it.id) && it.has_phone).length;
   }, [items, selectedIds]);
@@ -757,7 +864,53 @@ Please settle immediately to avoid collateral forfeiture/auction.
 
       {/* PRINT AREA (Hidden in UI, Visible during window.print() in A4 Portrait) */}
       <div id="print-area" className="hidden">
-        {printMode === 'letters' ? (
+        {printMode === 'fs_marked' ? (
+          fsMarkedBranchGroups.length === 0 ? (
+            <div className="p-8 text-center text-sm font-bold text-slate-700">
+              No F/S marked items match the selected filter criteria.
+            </div>
+          ) : (
+            <div className="p-2">
+              {fsMarkedBranchGroups.map((group) => (
+                <div key={group.branchId} className="mb-5" style={{ pageBreakInside: 'avoid' }}>
+                  <div className="text-center font-bold text-sm border border-slate-700 py-1 bg-slate-100">
+                    Branch {getBranchDisplayName(group.branchId)}
+                  </div>
+                  <table className="w-full border-collapse text-[10px]">
+                    <thead>
+                      <tr className="bg-slate-50">
+                        <th className="border border-slate-700 px-1.5 py-1 text-left">Bill Number</th>
+                        <th className="border border-slate-700 px-1.5 py-1 text-left">Item</th>
+                        <th className="border border-slate-700 px-1.5 py-1 text-right">Weight</th>
+                        <th className="border border-slate-700 px-1.5 py-1 text-right">Value</th>
+                        <th className="border border-slate-700 px-1.5 py-1 text-center">Pawning date</th>
+                        <th className="border border-slate-700 px-1.5 py-1 text-center">F/S Date</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {group.items.map((it) => (
+                        <tr key={it.id}>
+                          <td className="border border-slate-700 px-1.5 py-0.5 font-mono">{it.bill_no}</td>
+                          <td className="border border-slate-700 px-1.5 py-0.5">{it.item_type || 'Gold'}</td>
+                          <td className="border border-slate-700 px-1.5 py-0.5 text-right">{Number(it.weight || 0)} mg</td>
+                          <td className="border border-slate-700 px-1.5 py-0.5 text-right">Rs. {Number(it.price || 0).toLocaleString()}</td>
+                          <td className="border border-slate-700 px-1.5 py-0.5 text-center">{it.date || '—'}</td>
+                          <td className="border border-slate-700 px-1.5 py-0.5 text-center">{it.withdrawal_date || '—'}</td>
+                        </tr>
+                      ))}
+                      <tr className="font-bold bg-slate-50">
+                        <td colSpan={2} className="border border-slate-700 px-1.5 py-1 text-right">Total Weight / Value</td>
+                        <td className="border border-slate-700 px-1.5 py-1 text-right">{group.totalWeightMg.toLocaleString()} mg</td>
+                        <td className="border border-slate-700 px-1.5 py-1 text-right">Rs. {group.totalValue.toLocaleString()}</td>
+                        <td colSpan={2} className="border border-slate-700 px-1.5 py-1 text-center">{group.items.length} Items</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              ))}
+            </div>
+          )
+        ) : printMode === 'letters' ? (
           lettersToPrint.length === 0 ? (
             <div className="p-8 text-center text-sm font-bold text-slate-700">
               No letters selected to print.
@@ -1090,14 +1243,33 @@ Please settle immediately to avoid collateral forfeiture/auction.
             )}
 
             <Button
-              onClick={() => loadData(true)}
-              disabled={refreshing}
+              onClick={() => (activeTab === 'fs_marked' ? loadFsMarkedItems() : loadData(true))}
+              disabled={refreshing || fsMarkedLoading}
               variant="outline"
               className="h-10 px-3.5 bg-white/80 hover:bg-white text-slate-700 border-slate-200 font-bold rounded-2xl shadow-sm text-xs"
             >
-              <RefreshCcw className={`w-4 h-4 mr-1.5 ${refreshing ? 'animate-spin text-amber-600' : ''}`} />
+              <RefreshCcw className={`w-4 h-4 mr-1.5 ${refreshing || fsMarkedLoading ? 'animate-spin text-amber-600' : ''}`} />
               Refresh
             </Button>
+
+            {isAdmin && activeTab === 'fs_marked' && (
+              <>
+                <Button
+                  onClick={handlePrintFsMarkedPdf}
+                  variant="outline"
+                  className="h-10 px-3.5 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-700 border-indigo-200 font-bold rounded-2xl shadow-sm text-xs"
+                >
+                  <Printer className="w-4 h-4 mr-1.5" /> Print F/S List
+                </Button>
+                <Button
+                  onClick={exportFsMarkedBranchExcel}
+                  variant="outline"
+                  className="h-10 px-3.5 bg-amber-600 hover:bg-amber-700 text-white border-amber-700 font-bold rounded-2xl shadow-sm text-xs"
+                >
+                  <FileSpreadsheet className="w-4 h-4 mr-1.5" /> Export Excel (.xlsx)
+                </Button>
+              </>
+            )}
 
             {isAdmin && activeTab === 'items' && selectedIds.length > 0 && (
               <Button
@@ -1149,6 +1321,20 @@ Please settle immediately to avoid collateral forfeiture/auction.
             <FileText className="w-3.5 h-3.5" />
             Final Notice Letters (අවසාන දැන්වීම්)
           </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('fs_marked')}
+              className={`px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-2 transition-all cursor-pointer ${
+                activeTab === 'fs_marked'
+                  ? 'bg-amber-600 text-white shadow-md'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <Gavel className="w-3.5 h-3.5" />
+              F/S Marked &amp; Sold
+            </button>
+          )}
         </div>
 
         {/* KPI Metrics Dashboard (6 Cards) */}
@@ -1360,7 +1546,162 @@ Please settle immediately to avoid collateral forfeiture/auction.
           </div>
         </div>
 
-        {activeTab === 'items' && isAdmin ? (
+        {activeTab === 'fs_marked' && isAdmin ? (
+          /* F/S MARKED & SOLD TAB (Admin Only) */
+          <div className="space-y-4">
+            {/* F/S Batch Date Filter + Summary Strip */}
+            <div className="glass p-5 rounded-3xl border-white/40 shadow-xl bg-white/85 flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+              <div className="flex flex-wrap items-end gap-3.5">
+                <div>
+                  <label className="block text-[10px] font-black uppercase tracking-wider text-slate-500 mb-1">
+                    F/S Date From
+                  </label>
+                  <Input
+                    type="date"
+                    value={fsMarkedDateFrom}
+                    onChange={(e) => setFsMarkedDateFrom(e.target.value)}
+                    className="h-10 w-40 rounded-2xl bg-white border-slate-200 text-xs font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-black uppercase tracking-wider text-slate-500 mb-1">
+                    F/S Date To
+                  </label>
+                  <Input
+                    type="date"
+                    value={fsMarkedDateTo}
+                    onChange={(e) => setFsMarkedDateTo(e.target.value)}
+                    className="h-10 w-40 rounded-2xl bg-white border-slate-200 text-xs font-bold"
+                  />
+                </div>
+                {(fsMarkedDateFrom || fsMarkedDateTo) && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => {
+                      setFsMarkedDateFrom('');
+                      setFsMarkedDateTo('');
+                    }}
+                    className="h-10 px-3 rounded-2xl border-slate-200 text-xs font-bold text-slate-600"
+                  >
+                    Clear Dates
+                  </Button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-4 text-xs">
+                <div className="px-4 py-2 rounded-2xl bg-amber-50 border border-amber-200">
+                  <span className="text-amber-700 font-bold uppercase text-[10px] block">Total F/S Items</span>
+                  <span className="text-lg font-black text-amber-900">{fsMarkedSummary.total_count.toLocaleString()}</span>
+                </div>
+                <div className="px-4 py-2 rounded-2xl bg-indigo-50 border border-indigo-200">
+                  <span className="text-indigo-700 font-bold uppercase text-[10px] block">Total Weight</span>
+                  <span className="text-lg font-black text-indigo-900">
+                    {fsMarkedSummary.total_weight_mg.toLocaleString()} mg
+                    <span className="text-xs font-bold text-indigo-600 ml-1">
+                      ({(fsMarkedSummary.total_weight_mg / 1000).toFixed(2)} g)
+                    </span>
+                  </span>
+                </div>
+                <div className="px-4 py-2 rounded-2xl bg-rose-50 border border-rose-200">
+                  <span className="text-rose-700 font-bold uppercase text-[10px] block">Total Principal Value</span>
+                  <span className="text-lg font-black text-rose-900">Rs. {fsMarkedSummary.total_value.toLocaleString()}</span>
+                </div>
+              </div>
+            </div>
+
+            {/* F/S Marked Items Table */}
+            <Card className="glass border-white/40 shadow-2xl rounded-3xl overflow-hidden">
+              <CardContent className="p-0">
+                <Table className="w-full">
+                  <TableHeader className="bg-slate-50/90 border-b border-slate-200">
+                    <TableRow>
+                      <TableHead className="font-black text-xs text-slate-700 uppercase tracking-wider py-3.5 px-3 whitespace-nowrap">Bill No</TableHead>
+                      <TableHead className="font-black text-xs text-slate-700 uppercase tracking-wider py-3.5 px-3 whitespace-nowrap">Branch</TableHead>
+                      <TableHead className="font-black text-xs text-slate-700 uppercase tracking-wider py-3.5 px-3">Item</TableHead>
+                      <TableHead className="font-black text-xs text-slate-700 uppercase tracking-wider py-3.5 px-3 text-right whitespace-nowrap">Weight</TableHead>
+                      <TableHead className="font-black text-xs text-slate-700 uppercase tracking-wider py-3.5 px-3 text-right whitespace-nowrap">Value (LKR)</TableHead>
+                      <TableHead className="font-black text-xs text-slate-700 uppercase tracking-wider py-3.5 px-3 whitespace-nowrap">Pawning Date</TableHead>
+                      <TableHead className="font-black text-xs text-slate-700 uppercase tracking-wider py-3.5 px-3 whitespace-nowrap">F/S Date</TableHead>
+                      <TableHead className="font-black text-xs text-slate-700 uppercase tracking-wider py-3.5 px-3 text-center whitespace-nowrap">Status</TableHead>
+                      <TableHead className="font-black text-xs text-slate-700 uppercase tracking-wider py-3.5 px-3 text-center whitespace-nowrap">Action</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {fsMarkedLoading ? (
+                      <TableRow>
+                        <TableCell colSpan={9} className="h-48 text-center">
+                          <div className="flex flex-col items-center justify-center gap-3">
+                            <RefreshCcw className="w-7 h-7 text-amber-600 animate-spin" />
+                            <span className="text-xs font-bold text-slate-500 uppercase tracking-wider">
+                              Loading F/S marked &amp; sold items...
+                            </span>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    ) : fsMarkedItems.length === 0 ? (
+                      <TableRow>
+                        <TableCell colSpan={9} className="h-48 text-center text-sm font-bold text-slate-500">
+                          No F/S marked items found for the selected filters.
+                        </TableCell>
+                      </TableRow>
+                    ) : (
+                      fsMarkedItems.map((item) => (
+                        <TableRow key={item.id} className="hover:bg-amber-50/40">
+                          <TableCell className="py-3 px-3 font-mono font-black text-sm text-slate-900 whitespace-nowrap">
+                            {item.bill_no}
+                          </TableCell>
+                          <TableCell className="py-3 px-3 whitespace-nowrap">
+                            <span className="text-xs font-bold text-slate-700">
+                              {getBranchDisplayName(item.branch_id)} ({item.branch_id})
+                            </span>
+                          </TableCell>
+                          <TableCell className="py-3 px-3 text-xs font-semibold text-slate-800">
+                            {item.item_type || 'Gold'}
+                          </TableCell>
+                          <TableCell className="py-3 px-3 text-right font-mono text-xs font-bold text-slate-700 whitespace-nowrap">
+                            {Number(item.weight || 0).toLocaleString()} mg
+                          </TableCell>
+                          <TableCell className="py-3 px-3 text-right font-mono text-xs font-black text-slate-900 whitespace-nowrap">
+                            Rs. {Number(item.price || 0).toLocaleString()}
+                          </TableCell>
+                          <TableCell className="py-3 px-3 font-mono text-xs text-slate-600 whitespace-nowrap">
+                            {item.date || '—'}
+                          </TableCell>
+                          <TableCell className="py-3 px-3 whitespace-nowrap">
+                            <span className="font-mono text-xs font-bold text-rose-700 bg-rose-50 px-2 py-1 rounded-lg border border-rose-200">
+                              {item.withdrawal_date || '—'}
+                            </span>
+                          </TableCell>
+                          <TableCell className="py-3 px-3 text-center whitespace-nowrap">
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-black uppercase bg-amber-100 text-amber-800 border border-amber-300">
+                              F/S
+                            </span>
+                          </TableCell>
+                          <TableCell className="py-3 px-3 text-center whitespace-nowrap">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => {
+                                setRestoreModalItem(item);
+                                setRestoreNotes('');
+                              }}
+                              className="h-8 px-2.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-200 font-bold text-xs rounded-xl"
+                              title="Restore this item back to Active stock"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5 mr-1" />
+                              Restore
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      ))
+                    )}
+                  </TableBody>
+                </Table>
+              </CardContent>
+            </Card>
+          </div>
+        ) : activeTab === 'items' && isAdmin ? (
         /* Spacious, Full-Width Main FS Data Table */
         <Card className="glass border-white/40 shadow-2xl rounded-3xl overflow-hidden">
           <CardContent className="p-0">
@@ -1793,6 +2134,70 @@ Please settle immediately to avoid collateral forfeiture/auction.
                 </Table>
               </CardContent>
             </Card>
+          </div>
+        )}
+
+        {/* RESTORE F/S ITEM TO ACTIVE MODAL */}
+        {restoreModalItem && (
+          <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-100 space-y-4">
+              <div className="flex justify-between items-center pb-3 border-b border-slate-100">
+                <div className="flex items-center gap-2">
+                  <div className="p-2 bg-emerald-50 text-emerald-600 rounded-xl">
+                    <RotateCcw className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-black text-slate-900">Restore F/S Item to Active</h3>
+                    <p className="text-xs text-slate-500 font-medium">
+                      Bill #{restoreModalItem.bill_no} • {restoreModalItem.branch_id}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setRestoreModalItem(null)}
+                  className="p-1.5 rounded-xl hover:bg-slate-100 text-slate-500"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+                <div><strong>Item:</strong> {restoreModalItem.item_type || 'Gold'} ({Number(restoreModalItem.weight || 0)} mg)</div>
+                <div><strong>Value:</strong> Rs. {Number(restoreModalItem.price || 0).toLocaleString()}</div>
+                <div><strong>F/S Date:</strong> {restoreModalItem.withdrawal_date || '—'}</div>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-black uppercase tracking-wider text-slate-500 mb-1">
+                  Reason / Notes (Optional)
+                </label>
+                <Input
+                  value={restoreNotes}
+                  onChange={(e) => setRestoreNotes(e.target.value)}
+                  placeholder="e.g. Marked F/S by mistake / Customer settled..."
+                  className="h-10 rounded-xl text-xs"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setRestoreModalItem(null)}
+                  className="rounded-xl text-xs font-bold"
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  disabled={restoreLoading}
+                  onClick={handleConfirmRestoreFsItem}
+                  className="rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white"
+                >
+                  {restoreLoading ? 'Restoring...' : 'Confirm Restore to Active'}
+                </Button>
+              </div>
+            </div>
           </div>
         )}
 
