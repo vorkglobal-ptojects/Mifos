@@ -1078,9 +1078,30 @@ export async function syncPawnAndStockUpdate(params: {
       pawnPatch.weight_mg = Number(u.weight_mg);
       pawnPatch.weight_grams = Number((Number(u.weight_mg) / 1000).toFixed(3));
     }
-    if (u.description !== undefined) pawnPatch.description = u.description;
-    else if (params.source === 'STOCK' && u.item_type && (!pawn.description || pawn.description.trim() === (stock?.item_type || '').trim())) {
-      pawnPatch.description = String(u.item_type).trim();
+    if (u.description !== undefined) {
+      pawnPatch.description = u.description;
+    } else if (params.source === 'STOCK' && (u.item_type !== undefined || hasBillRename)) {
+      const existingDesc = String(pawn.description || '').trim();
+      const oldShort = stripBranchPrefix(oldBillNo).trim();
+      const nextShort = shortBillNo || oldShort;
+      const damageTagMatch = existingDesc.match(/(\[DAMAGED[^\]]*\])/i);
+      const damageSuffix = damageTagMatch ? ` ${damageTagMatch[1]}` : '';
+      const nextItemType = u.item_type !== undefined ? String(u.item_type).trim() : '';
+      const itemTypeChanged = Boolean(nextItemType && stock?.item_type && nextItemType !== String(stock.item_type).trim());
+
+      if (itemTypeChanged) {
+        const effMg = pawnPatch.weight_mg ?? pawn.weight_mg ?? (rawNewWeightGrams !== undefined ? Math.round(rawNewWeightGrams * 1000) : 0);
+        const weightPart = effMg > 0 ? ` (${effMg}mg)` : '';
+        pawnPatch.description = nextShort
+          ? `${nextShort} | ${nextItemType}${weightPart}${damageSuffix}`
+          : `${nextItemType}${weightPart}${damageSuffix}`;
+      } else if (hasBillRename && oldShort && nextShort && oldShort !== nextShort) {
+        if (existingDesc.includes(oldShort)) {
+          pawnPatch.description = existingDesc.split(oldShort).join(nextShort);
+        } else if (!existingDesc && stock?.item_type) {
+          pawnPatch.description = `${nextShort} | ${stock.item_type}${damageSuffix}`;
+        }
+      }
     }
     if (u.period_months !== undefined && Number.isFinite(Number(u.period_months))) {
       pawnPatch.period_months = Number(u.period_months);
@@ -1163,7 +1184,30 @@ export async function syncPawnAndStockUpdate(params: {
       .eq('pawn_id', pawn.id);
 
     if (pItems && pItems.length > 0) {
-      if (pItems.length === 1) {
+      const oldShort = stripBranchPrefix(oldBillNo).trim();
+      const nextShort = shortBillNo || oldShort;
+      const incomingItemType = u.item_type !== undefined ? String(u.item_type).trim() : '';
+      const isSingleIncomingType = Boolean(incomingItemType && !incomingItemType.includes(','));
+
+      if (pItems.length > 1 && params.source === 'STOCK' && isSingleIncomingType && stock?.item_type && incomingItemType !== String(stock.item_type).trim()) {
+        // Consolidate multi-item rows when stock edit specifies a single replacement item_type
+        const effGrams = rawNewWeightGrams !== undefined && Number.isFinite(rawNewWeightGrams)
+          ? Number(rawNewWeightGrams.toFixed(3))
+          : Number(updatedPawn?.weight_grams || pawn.weight_grams || 0);
+        const effMg = Math.round(effGrams * 1000);
+        const effAppraised = Number(updatedPawn?.appraised_value || pawn.appraised_value || rawNewAmount || 0);
+        await adminSupabase.from('pawn_items').delete().eq('pawn_id', pawn.id);
+        await adminSupabase.from('pawn_items').insert([{
+          id: crypto.randomUUID(),
+          pawn_id: pawn.id,
+          item_type: incomingItemType,
+          purity: pItems[0].purity || '22K',
+          weight_grams: effGrams,
+          weight_mg: effMg,
+          appraised_value: effAppraised,
+          description: `${incomingItemType} (${nextShort || updatedPawn?.bill_no || ''})`.trim(),
+        }]);
+      } else if (pItems.length === 1) {
         const itemPatch: Record<string, any> = {};
         if (rawNewWeightGrams !== undefined && Number.isFinite(rawNewWeightGrams)) {
           itemPatch.weight_grams = Number(rawNewWeightGrams.toFixed(3));
@@ -1172,21 +1216,31 @@ export async function syncPawnAndStockUpdate(params: {
         if (u.appraised_value !== undefined && Number.isFinite(Number(u.appraised_value))) {
           itemPatch.appraised_value = Number(u.appraised_value);
         }
-        if (u.item_type !== undefined) itemPatch.item_type = String(u.item_type).trim();
-        if (u.description !== undefined) itemPatch.description = String(u.description).trim();
+        if (u.item_type !== undefined) itemPatch.item_type = incomingItemType;
+        if (u.description !== undefined) {
+          itemPatch.description = String(u.description).trim();
+        } else if (hasBillRename && oldShort && nextShort && String(pItems[0].description || '').includes(oldShort)) {
+          itemPatch.description = String(pItems[0].description).split(oldShort).join(nextShort);
+        }
         if (Object.keys(itemPatch).length > 0) {
           await adminSupabase.from('pawn_items').update(itemPatch).eq('id', pItems[0].id);
         }
-      } else if (rawNewWeightGrams !== undefined && Number.isFinite(rawNewWeightGrams)) {
+      } else {
         const oldSum = pItems.reduce((s: number, it: any) => s + Number(it.weight_grams || 0), 0);
-        if (oldSum > 0) {
-          const factor = rawNewWeightGrams / oldSum;
-          for (const it of pItems) {
+        const shouldScale = rawNewWeightGrams !== undefined && Number.isFinite(rawNewWeightGrams) && oldSum > 0;
+        const factor = shouldScale ? rawNewWeightGrams! / oldSum : 1;
+        for (const it of pItems) {
+          const itPatch: Record<string, any> = {};
+          if (shouldScale) {
             const scaledG = Number((Number(it.weight_grams || 0) * factor).toFixed(3));
-            await adminSupabase
-              .from('pawn_items')
-              .update({ weight_grams: scaledG, weight_mg: Math.round(scaledG * 1000) })
-              .eq('id', it.id);
+            itPatch.weight_grams = scaledG;
+            itPatch.weight_mg = Math.round(scaledG * 1000);
+          }
+          if (hasBillRename && oldShort && nextShort && String(it.description || '').includes(oldShort)) {
+            itPatch.description = String(it.description).split(oldShort).join(nextShort);
+          }
+          if (Object.keys(itPatch).length > 0) {
+            await adminSupabase.from('pawn_items').update(itPatch).eq('id', it.id);
           }
         }
       }

@@ -10,7 +10,7 @@ import { Badge } from "@/components/ui/badge"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { 
   Plus, Search, FileText, Package, TrendingUp, AlertTriangle,
-  Pencil, Trash2, RefreshCcw, Printer, Filter, UserCheck, Calculator, Coins, Scale, Download, Send, Smartphone, Bluetooth, Camera, MapPin, MoreVertical, ShieldCheck, Check, Lock, Tag, Copy
+  Pencil, Trash2, RefreshCcw, Printer, Filter, UserCheck, Calculator, Coins, Scale, Download, Send, Smartphone, Bluetooth, Camera, MapPin, MoreVertical, ShieldCheck, Check, Lock, Tag, Copy, Upload
 } from "lucide-react"
 import { WebBluetoothTransport } from "@/lib/bluetooth/WebBluetoothTransport";
 import { EscPosAdapter } from "@/lib/bluetooth/EscPosAdapter";
@@ -26,6 +26,7 @@ import {
 import { ItemEvaluationModal } from "@/components/ItemEvaluationModal"
 import { CustomerSelectionModal } from "@/components/CustomerSelectionModal"
 import ChangeRequestModal from "@/components/ChangeRequestModal"
+import { WebcamCapture } from "@/components/WebcamCapture"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { toast } from "sonner"
@@ -128,6 +129,8 @@ export default function PawnesPage() {
   const [isBranchFilterOpen, setIsBranchFilterOpen] = useState(false);
   const branchDropdownRef                         = useRef<HTMLDivElement>(null);
   const [redemptionReceiptData, setRedemptionReceiptData] = useState<any>(null);
+  const [smsPromptState, setSmsPromptState] = useState<{ pawn: any; phone: string } | null>(null);
+  const [smsPromptSending, setSmsPromptSending] = useState(false);
 
   // Close branch dropdown popover when clicking outside
   useEffect(() => {
@@ -153,6 +156,8 @@ export default function PawnesPage() {
     waterPhoto?: string | null;
     airWeight?: number | string | null;
     waterWeight?: number | string | null;
+    damagePhoto?: string | null;
+    damageNotes?: string | null;
     kycFront?: string | null;
     kycBack?: string | null;
     kycSignature?: string | null;
@@ -162,6 +167,8 @@ export default function PawnesPage() {
     customerName: '',
     airPhoto: null,
     waterPhoto: null,
+    damagePhoto: null,
+    damageNotes: null,
     kycFront: null,
     kycBack: null,
     kycSignature: null,
@@ -172,21 +179,39 @@ export default function PawnesPage() {
     let water = pawn.water_weight_photo_url || null;
     let aw = pawn.evaluation_air_weight || pawn.weight_mg || null;
     let ww = pawn.evaluation_water_weight || null;
+    let dmgPhoto = pawn.damage_photo_url || null;
+    let dmgNotes = pawn.damage_notes || null;
 
     const cleanBill = getBillNo(pawn);
-    if (!air && !water && cleanBill) {
+    if (cleanBill) {
       try {
         const res = await fetch(`/api/evaluations?billNo=${encodeURIComponent(cleanBill)}`, { headers: getAuthHeaders() });
         const json = await res.json();
         if (json.evaluations && json.evaluations.length > 0) {
-          const ev = json.evaluations[0];
-          air = ev.air_weight_photo_url;
-          water = ev.water_weight_photo_url;
-          aw = ev.air_weight;
-          ww = ev.water_weight;
+          const ev = json.evaluations.find((e: any) => !e.status?.includes(':DAMAGED')) || json.evaluations[0];
+          if (!air) air = ev.air_weight_photo_url;
+          if (!water) water = ev.water_weight_photo_url;
+          if (!aw) aw = ev.air_weight;
+          if (!ww) ww = ev.water_weight;
+
+          const dmgEv = json.evaluations.find((e: any) => e.status?.includes(':DAMAGED'));
+          if (dmgEv) {
+            dmgPhoto = dmgEv.air_weight_photo_url || dmgEv.water_weight_photo_url || null;
+            if (dmgEv.estimated_karat?.startsWith('DAMAGED:')) {
+              dmgNotes = dmgEv.estimated_karat.replace('DAMAGED:', '').trim();
+            }
+          }
         }
       } catch (err) {
         console.warn('Could not fetch weight photos:', err);
+      }
+    }
+
+    // Check description for damage remarks if not extracted from evaluation
+    if (!dmgNotes && pawn.description && pawn.description.includes('[DAMAGED')) {
+      const match = pawn.description.match(/\[DAMAGED(?::\s*([^\]]+))?\]/);
+      if (match && match[1]) {
+        dmgNotes = match[1].trim();
       }
     }
 
@@ -227,6 +252,8 @@ export default function PawnesPage() {
       waterPhoto: water,
       airWeight: aw,
       waterWeight: ww,
+      damagePhoto: dmgPhoto,
+      damageNotes: dmgNotes,
       kycFront,
       kycBack,
       kycSignature,
@@ -269,6 +296,31 @@ export default function PawnesPage() {
     { itemType: 'CH', purity: '22K', description: '', customType: '', weightMg: '', appraisedValue: '' }
   ]);
   const [itemsTouched, setItemsTouched] = useState(false);
+
+  // Damaged Item State & Photo Snap
+  const [isDamaged, setIsDamaged] = useState<boolean>(false);
+  const [damageNotes, setDamageNotes] = useState<string>('');
+  const [damagePhoto, setDamagePhoto] = useState<string | null>(null);
+  const [showDamageCapture, setShowDamageCapture] = useState<boolean>(false);
+  const damageFileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleDamageFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      const toastId = toast.loading('Processing damaged product photo...');
+      compressImage(file, 1280, 960, 0.82).then((compressed) => {
+        if (compressed) {
+          setDamagePhoto(compressed);
+          toast.success('Damaged product photo attached!', { id: toastId });
+        } else {
+          toast.error('Could not process image', { id: toastId });
+        }
+      }).catch(err => {
+        toast.error('Image compression failed', { id: toastId });
+      });
+      e.target.value = '';
+    }
+  };
 
   const handleAddItem = () => {
     setItemsTouched(true);
@@ -835,6 +887,7 @@ export default function PawnesPage() {
     setClientPhone(''); setClientAddress('');
     setItemsList([{ itemType: 'CH', purity: '22K', description: '', customType: '', weightMg: '', appraisedValue: '' }]);
     setItemsTouched(false);
+    setIsDamaged(false); setDamageNotes(''); setDamagePhoto(null); setShowDamageCapture(false);
     setEditingPawn(null); setResolvedName(''); setShowSuggestions(false);
     setShowInlineReg(false); setInlineNic(''); setInlineName(''); setInlinePhone(''); setInlineAddress('');
     setShowKycStep(false); setNewClientId(''); setKycFront(null); setKycBack(null); setKycSign(null);
@@ -1155,12 +1208,32 @@ export default function PawnesPage() {
 
     setAppraisal(String(pawn.disbursed_amount || pawn.appraised_value || ''));
     setAmount(String(pawn.disbursed_amount || ''));
+
+    // Populate damaged item state if editing pawn
+    const isPawnDamaged = Boolean(desc.includes('[DAMAGED') || pawn.is_damaged);
+    setIsDamaged(isPawnDamaged);
+    if (isPawnDamaged) {
+      const match = desc.match(/\[DAMAGED(?::\s*([^\]]+))?\]/);
+      setDamageNotes(match && match[1] ? match[1].trim() : '');
+    } else {
+      setDamageNotes('');
+    }
+    setDamagePhoto(pawn.damage_photo_url || null);
+    setShowDamageCapture(false);
+
     setIsOpen(true);
   };
 
   const handleSave = async () => {
     if (!clientId || !amount) {
       toast.error('Missing required fields', { description: 'Please select a Customer and enter Disbursed Amount.' });
+      return;
+    }
+
+    if (isDamaged && !damagePhoto) {
+      toast.error('Photo of damaged product is required', {
+        description: 'You indicated that the item is damaged. Please snap or upload a photo of the damaged product before saving.'
+      });
       return;
     }
 
@@ -1300,7 +1373,10 @@ export default function PawnesPage() {
           waterWeightPhoto: evaluationData?.waterWeightPhoto || null,
           waterWeight: evaluationData?.waterWeight || null,
           specificGravity: evaluationData?.specificGravity || null,
-          estimatedKarat: evaluationData?.estimatedKarat || null
+          estimatedKarat: evaluationData?.estimatedKarat || null,
+          isDamaged,
+          damageNotes: isDamaged ? damageNotes : '',
+          damagePhoto: isDamaged ? damagePhoto : null
         }),
       });
 
@@ -1312,6 +1388,11 @@ export default function PawnesPage() {
       const savedData = await res.json();
 
       toast.success(editingPawn ? 'Pawn ticket updated!' : 'Pawn ticket created & synced to vault stock!', { id: toastId });
+      if (!editingPawn && savedData?.sms && ['FAILED', 'QUEUED', 'NOT_CONFIGURED', 'INVALID_PHONE'].includes(savedData.sms.status)) {
+        toast.warning(`Ticket saved, SMS ${savedData.sms.status}`, {
+          description: savedData.sms.error || savedData.sms.notice || 'Customer SMS could not be dispatched.',
+        });
+      }
       setIsOpen(false);
       resetForm();
       try {
@@ -1485,6 +1566,11 @@ export default function PawnesPage() {
 
       const data = await res.json();
       toast.success(`Pawn redeemed! Posted GL Journal Entry: ${data.journalEntryId}`, { id: toastId });
+      if (data?.sms && ['FAILED', 'QUEUED', 'NOT_CONFIGURED', 'INVALID_PHONE'].includes(data.sms.status)) {
+        toast.warning(`Redeemed, SMS ${data.sms.status}`, {
+          description: data.sms.error || data.sms.notice || 'Redemption SMS could not be dispatched.',
+        });
+      }
 
       const calc = calculateRedemption(
         redeemingPawn.disbursed_amount || 0,
@@ -1523,38 +1609,31 @@ export default function PawnesPage() {
         headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
         body: JSON.stringify({ approvedBy: `Branch Office / ${userRole}` })
       });
+      const approveData = await res.json();
       if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || 'Approval failed');
+        throw new Error(approveData.error || 'Approval failed');
       }
       toast.success('Pawn ticket approved successfully!', { id: toastId });
+      if (approveData?.sms && ['FAILED', 'QUEUED', 'NOT_CONFIGURED', 'INVALID_PHONE'].includes(approveData.sms.status)) {
+        toast.warning(`Approved, SMS ${approveData.sms.status}`, {
+          description: approveData.sms.error || approveData.sms.notice || 'Approval SMS could not be dispatched.',
+        });
+      }
       loadPawns();
     } catch (err: any) {
       toast.error('Approval failed', { description: err.message, id: toastId });
     }
   };
 
-  const handleSendReminder = async (pawn: any) => {
-    let custPhone = pawn.client_phone || pawn.phone;
-    if (!custPhone && pawn.clients) custPhone = pawn.clients.phone;
-    if (!custPhone && pawn.client_id) {
-      const matched = clientsList.find(c => String(c.id).toLowerCase() === String(pawn.client_id).toLowerCase() || String(c.nationalId).toLowerCase() === String(pawn.client_id).toLowerCase());
-      custPhone = matched?.phone;
-    }
-
-    if (!custPhone) {
-      const inputPhone = prompt("Enter customer mobile number for SMS reminder:");
-      if (!inputPhone) return;
-      custPhone = inputPhone;
-    }
-
+  const dispatchReminderForPawn = async (pawn: any, custPhone: string) => {
     const billDisplay = getBillNo(pawn);
     const amountVal = pawn.disbursed_amount || 0;
     const cName = getCustomerName(pawn) || 'Valued Customer';
     const reminderMsg = buildPawnReminderSms({
       customerName: cName,
       ticketNo: billDisplay,
-      amount: amountVal
+      amount: amountVal,
+      branchName: pawn.branch_id || undefined,
     });
 
     const toastId = toast.loading(`Dispatching SMS reminder to ${custPhone}...`);
@@ -1565,6 +1644,13 @@ export default function PawnesPage() {
         body: JSON.stringify({
           phone: custPhone,
           message: reminderMsg,
+          useSavedTemplate: true,
+          templateKey: 'REMINDER',
+          templateVars: {
+            customer_name: cName,
+            ticket_no: billDisplay,
+            amount: (Number(amountVal) || 0).toLocaleString(),
+          },
           ticketNo: billDisplay,
           amount: amountVal,
           type: 'REMINDER',
@@ -1580,15 +1666,33 @@ export default function PawnesPage() {
         });
       } else if (res.ok && data.status === 'QUEUED') {
         toast.warning(`SMS Queued for Retry (${data.phone || custPhone})`, {
-          description: data.notice || 'Gateway offline — saved in SMS Retry Queue.',
+          description: data.notice || 'Limit or gateway offline — saved in SMS Retry Queue.',
           id: toastId
         });
       } else {
         toast.error(data.error || data.notice || 'Failed to send SMS reminder', { id: toastId });
       }
+      return res.ok && (data.status === 'SENT' || data.status === 'QUEUED');
     } catch (err: any) {
       toast.error('Error sending SMS reminder: ' + err.message, { id: toastId });
+      return false;
     }
+  };
+
+  const handleSendReminder = async (pawn: any) => {
+    let custPhone = pawn.client_phone || pawn.phone;
+    if (!custPhone && pawn.clients) custPhone = pawn.clients.phone;
+    if (!custPhone && pawn.client_id) {
+      const matched = clientsList.find(c => String(c.id).toLowerCase() === String(pawn.client_id).toLowerCase() || String(c.nationalId).toLowerCase() === String(pawn.client_id).toLowerCase());
+      custPhone = matched?.phone;
+    }
+
+    if (!custPhone) {
+      setSmsPromptState({ pawn, phone: '' });
+      return;
+    }
+
+    await dispatchReminderForPawn(pawn, custPhone);
   };
 
   const openDetails = (pawn: any) => {
@@ -2623,6 +2727,167 @@ export default function PawnesPage() {
                   })}
                 </div>
 
+                {/* Item Damage Condition & Photo Snap Section */}
+                <div className={`p-3.5 rounded-2xl border transition-all ${isDamaged ? 'bg-rose-50/70 border-rose-200 shadow-sm' : 'bg-slate-50 border-slate-200'}`}>
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <div className={`p-1.5 rounded-lg ${isDamaged ? 'bg-rose-500 text-white' : 'bg-slate-200 text-slate-600'}`}>
+                        <AlertTriangle className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <Label className="text-xs font-black text-slate-800 uppercase tracking-wider block">
+                          Is Item Damaged?
+                        </Label>
+                        <p className="text-[10px] text-slate-500 font-medium">
+                          {isDamaged ? 'Damage photo required for record & audit' : 'Mark if the collateral has damages, scratches, or breaks'}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Toggle Buttons: No / Yes */}
+                    <div className="flex items-center p-0.5 bg-slate-200/80 rounded-xl shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsDamaged(false);
+                          setDamagePhoto(null);
+                          setDamageNotes('');
+                        }}
+                        className={`px-3 py-1 text-xs font-black rounded-lg transition-all ${
+                          !isDamaged ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-800'
+                        }`}
+                      >
+                        No
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsDamaged(true)}
+                        className={`px-3 py-1 text-xs font-black rounded-lg transition-all ${
+                          isDamaged ? 'bg-rose-600 text-white shadow-sm' : 'text-slate-500 hover:text-rose-700'
+                        }`}
+                      >
+                        Yes
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Damaged Item Details & Photo Capture */}
+                  {isDamaged && (
+                    <div className="mt-3.5 pt-3.5 border-t border-rose-200/80 space-y-3">
+                      <div className="grid gap-1.5">
+                        <Label className="text-[10px] font-black uppercase tracking-wider text-rose-800">
+                          Damage Notes / Remarks (Optional)
+                        </Label>
+                        <Input
+                          value={damageNotes}
+                          onChange={e => setDamageNotes(e.target.value)}
+                          placeholder="e.g. Broken hook / clasp, deep bend on side, stone missing..."
+                          className="h-8 bg-white border-rose-200 text-xs font-medium placeholder:text-rose-300"
+                        />
+                      </div>
+
+                      {/* Snap of the Damaged Product */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <Label className="text-[10px] font-black uppercase tracking-wider text-rose-900 flex items-center gap-1.5">
+                            <Camera className="w-3.5 h-3.5 text-rose-600" />
+                            Snap of Damaged Product <span className="text-rose-600 font-black">*Required</span>
+                          </Label>
+                          {damagePhoto && (
+                            <span className="text-[9px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-full flex items-center gap-1">
+                              <Check className="w-2.5 h-2.5" /> Photo Captured
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Hidden direct file input for instant file picker selection */}
+                        <input
+                          ref={damageFileInputRef}
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          onChange={handleDamageFileUpload}
+                        />
+
+                        {damagePhoto ? (
+                          <div className="relative rounded-xl overflow-hidden border border-rose-300 bg-black/90 p-1 flex items-center justify-between">
+                            <div className="flex items-center gap-2">
+                              <img
+                                src={damagePhoto}
+                                alt="Damaged product snap"
+                                className="w-16 h-14 object-cover rounded-lg border border-slate-700 cursor-zoom-in"
+                                onClick={() => {
+                                  const w = window.open("");
+                                  w?.document.write(`<img src="${damagePhoto}" style="max-width:100%;height:auto;margin:auto;display:block;"/>`);
+                                }}
+                              />
+                              <div className="text-left">
+                                <p className="text-[11px] font-black text-white">Damaged Product Snap</p>
+                                <p className="text-[10px] text-slate-300">Click to view full photo</p>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 pr-2">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="secondary"
+                                onClick={() => setShowDamageCapture(true)}
+                                className="h-7 px-2.5 text-[10px] font-black bg-white/20 hover:bg-white/30 text-white rounded-lg"
+                              >
+                                Retake
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                onClick={() => damageFileInputRef.current?.click()}
+                                className="h-7 px-2.5 text-[10px] font-black text-white border-white/30 hover:bg-white/20 rounded-lg gap-1"
+                              >
+                                <Upload className="w-3 h-3" /> File
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="destructive"
+                                onClick={() => setDamagePhoto(null)}
+                                className="h-7 px-2 text-[10px] font-black rounded-lg"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </Button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="p-3 rounded-xl border border-dashed border-rose-300 bg-rose-50/50 flex flex-col sm:flex-row items-center justify-between gap-2.5">
+                            <div className="flex items-center gap-2 text-rose-700">
+                              <Camera className="w-5 h-5 shrink-0" />
+                              <span className="text-xs font-bold text-left">
+                                Capture live webcam snap or upload a photo of the damaged product.
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <Button
+                                type="button"
+                                onClick={() => setShowDamageCapture(true)}
+                                className="h-8 px-3.5 bg-rose-600 hover:bg-rose-700 text-white font-black text-xs rounded-xl shadow gap-1.5"
+                              >
+                                <Camera className="w-3.5 h-3.5" /> Take Snap
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                onClick={() => damageFileInputRef.current?.click()}
+                                className="h-8 px-3 border-rose-300 text-rose-700 hover:bg-rose-100 font-black text-xs rounded-xl shadow-sm gap-1.5 bg-white"
+                              >
+                                <Upload className="w-3.5 h-3.5" /> Upload File
+                              </Button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 {/* Aggregate Summary */}
                 <div className="p-3 bg-amber-500/10 border border-amber-500/20 rounded-2xl flex items-center justify-between text-xs flex-wrap gap-1">
                   <div className="flex items-center gap-2 text-amber-900 font-bold">
@@ -2665,6 +2930,35 @@ export default function PawnesPage() {
           </div>
         </DialogContent>
       </Dialog>
+
+      {/* Damaged Item Snap Camera / Upload Modal (Overlay with z-[99999] so it always shows above the Pawn dialog) */}
+      {showDamageCapture && (
+        <div className="fixed inset-0 z-[99999] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="relative w-full max-w-lg bg-slate-900 border border-slate-700 rounded-2xl p-4 shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-800 text-white">
+              <span className="text-xs font-black uppercase tracking-wider flex items-center gap-2 text-rose-400">
+                <Camera className="w-4 h-4" /> Snap Damaged Item Photo
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowDamageCapture(false)}
+                className="text-slate-400 hover:text-white px-2 py-1 rounded-lg text-xs font-bold"
+              >
+                ✕ Close
+              </button>
+            </div>
+            <WebcamCapture
+              initialImage={damagePhoto}
+              onCapture={(img) => {
+                setDamagePhoto(img);
+                setShowDamageCapture(false);
+                toast.success("Damaged item snap captured!");
+              }}
+              onClose={() => setShowDamageCapture(false)}
+            />
+          </div>
+        </div>
+      )}
 
       {/* Summary Stats */}
       <div className="grid gap-6 md:grid-cols-3">
@@ -3407,6 +3701,45 @@ export default function PawnesPage() {
         getCleanDescription={getCleanDescription}
       />
 
+      {/* Missing Phone Prompt Modal for SMS Reminder */}
+      <Dialog open={Boolean(smsPromptState)} onOpenChange={(v) => !v && setSmsPromptState(null)}>
+        <DialogContent className="w-[95vw] sm:max-w-md bg-white border border-slate-200 rounded-2xl p-6">
+          <DialogHeader>
+            <DialogTitle className="text-base font-black text-slate-900">Enter Customer Mobile Number</DialogTitle>
+            <DialogDescription className="text-xs text-slate-500">
+              No mobile number is saved on Bill #{smsPromptState?.pawn ? getBillNo(smsPromptState.pawn) : ''}. Enter a Sri Lankan number (e.g. 0771234567) to send the reminder SMS.
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!smsPromptState?.phone?.trim()) return toast.error('Enter a valid mobile number.');
+              setSmsPromptSending(true);
+              const ok = await dispatchReminderForPawn(smsPromptState.pawn, smsPromptState.phone.trim());
+              setSmsPromptSending(false);
+              if (ok) setSmsPromptState(null);
+            }}
+            className="space-y-4 mt-2"
+          >
+            <Input
+              value={smsPromptState?.phone || ''}
+              onChange={(e) => setSmsPromptState((prev) => (prev ? { ...prev, phone: e.target.value } : null))}
+              placeholder="0771234567"
+              className="h-11 rounded-xl font-mono text-sm"
+              autoFocus
+            />
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="outline" onClick={() => setSmsPromptState(null)} className="rounded-xl text-xs font-bold">
+                Cancel
+              </Button>
+              <Button type="submit" disabled={smsPromptSending} className="bg-amber-500 hover:bg-amber-600 text-slate-950 font-black rounded-xl text-xs">
+                {smsPromptSending ? 'Sending...' : 'Send Reminder SMS'}
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
+
       {/* Captured Weight Photos Viewer Modal */}
       <Dialog 
         open={viewPhotoModal.isOpen} 
@@ -3509,7 +3842,48 @@ export default function PawnesPage() {
               )}
             </div>
 
-            {/* Customer Identity & KYC Photos Section */}
+              {/* Damaged Item Photo Section */}
+              {viewPhotoModal.damagePhoto && (
+                <div className="pt-4 border-t border-slate-200">
+                  <div className="flex items-center justify-between mb-3">
+                    <span className="text-xs font-black uppercase tracking-wider text-rose-700 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
+                      Damaged Item Record & Snap
+                    </span>
+                    {viewPhotoModal.damageNotes && (
+                      <span className="text-xs font-bold text-rose-800 bg-rose-50 border border-rose-200 px-2.5 py-1 rounded-lg">
+                        Note: {viewPhotoModal.damageNotes}
+                      </span>
+                    )}
+                  </div>
+                  <div className="bg-rose-50/60 rounded-2xl p-4 border border-rose-200 flex flex-col items-center max-w-md mx-auto">
+                    <div className="w-full flex items-center justify-between mb-2">
+                      <span className="text-xs font-black uppercase tracking-wider text-rose-900 flex items-center gap-1.5">
+                        <span className="w-2.5 h-2.5 rounded-full bg-rose-600"></span> Damaged Product Snap
+                      </span>
+                      <span className="text-[10px] font-bold text-rose-700 bg-rose-100 px-2 py-0.5 rounded-full">
+                        Defect / Break Evidence
+                      </span>
+                    </div>
+                    <div className="w-full aspect-[4/3] bg-black/95 rounded-xl overflow-hidden shadow-inner flex items-center justify-center border border-rose-300">
+                      <img 
+                        src={viewPhotoModal.damagePhoto} 
+                        alt="Damaged item product snap" 
+                        className="w-full h-full object-contain cursor-zoom-in"
+                        onClick={() => {
+                          const w = window.open("");
+                          w?.document.write(`<img src="${viewPhotoModal.damagePhoto}" style="max-width:100%;height:auto;margin:auto;display:block;"/>`);
+                        }}
+                      />
+                    </div>
+                    <p className="text-[10px] text-rose-700 font-medium mt-2 text-center">
+                      Click image to inspect in full resolution
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Customer Identity & KYC Photos Section */}
             {(viewPhotoModal.kycFront || viewPhotoModal.kycBack || viewPhotoModal.kycSignature) && (
               <div className="pt-4 border-t border-slate-200">
                 <div className="flex items-center justify-between mb-3">

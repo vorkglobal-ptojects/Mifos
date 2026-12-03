@@ -33,6 +33,7 @@ import { toast } from 'sonner';
 import { WebBluetoothTransport } from '@/lib/bluetooth/WebBluetoothTransport';
 import { EscPosAdapter } from '@/lib/bluetooth/EscPosAdapter';
 import { getAuthHeaders } from '@/lib/getAuthHeaders';
+import { fetchWithAuthRefresh } from '@/lib/auth-fetch';
 
 interface ClientItem {
   id: string;
@@ -175,14 +176,25 @@ export default function InterestPaymentPage() {
               const isDummy = !nicKey || ['0', '-', 'N/A', 'NA', 'NONE', 'NULL'].includes(nicKey);
               const scopedKey = `${brKey}::${nicKey}`;
               if (!isDummy && seenKeys.has(scopedKey)) {
-                // Attach linked bills to existing same-branch client record if missing
+                // Attach and merge linked bills into existing same-branch client record
                 const existing = combined.find(c => {
                   const cNic = String(c.national_id || c.nationalId || c.nic || '').trim().toUpperCase();
                   const cBr = String(c.branch_id || c.branchId || '').trim().toUpperCase();
                   return cNic === nicKey && cBr === brKey;
                 });
-                if (existing && (sc.bills || sc.bill_numbers) && !existing.bills) {
-                  existing.bills = sc.bills || sc.bill_numbers;
+                if (existing) {
+                  const incomingBills = sc.bills || sc.bill_numbers || '';
+                  if (incomingBills) {
+                    const currentList = (existing.bills || '')
+                      .split(',')
+                      .map((b: string) => b.trim())
+                      .filter(Boolean);
+                    const incomingList = incomingBills
+                      .split(',')
+                      .map((b: string) => b.trim())
+                      .filter(Boolean);
+                    existing.bills = Array.from(new Set([...currentList, ...incomingList])).join(', ');
+                  }
                 }
                 continue;
               }
@@ -374,9 +386,8 @@ export default function InterestPaymentPage() {
   const loadInterestHistory = async (billNo: string) => {
     setIsLoadingHistory(true);
     try {
-      const res = await fetch(`/api/stock/interest?bill_no=${encodeURIComponent(billNo)}`, {
-        cache: 'no-store',
-        headers: getAuthHeaders()
+      const res = await fetchWithAuthRefresh(`/api/stock/interest?bill_no=${encodeURIComponent(billNo)}`, {
+        cache: 'no-store'
       });
       if (res.ok) {
         const json = await res.json();
@@ -483,9 +494,9 @@ export default function InterestPaymentPage() {
         notes: `${paymentNotes || 'Pawn Interest Payment'} [Mode: ${paymentMode}] [Cashier: ${cashierName}]`
       };
 
-      const res = await fetch('/api/stock/interest', {
+      const res = await fetchWithAuthRefresh('/api/stock/interest', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
 
@@ -495,6 +506,11 @@ export default function InterestPaymentPage() {
       }
 
       toast.success(`Interest Rs. ${numericAmount.toLocaleString()} recorded for Bill ${selectedBill.bill_no} ✓`, { id: toastId });
+      if (result.sms && ['FAILED', 'QUEUED', 'NOT_CONFIGURED', 'INVALID_PHONE'].includes(result.sms.status)) {
+        toast.warning(`Payment saved, SMS ${result.sms.status}`, {
+          description: result.sms.error || result.sms.notice || 'Check SMS Gateway settings or customer mobile number.',
+        });
+      }
 
       // Build receipt data
       const receiptData = {

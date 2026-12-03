@@ -1,8 +1,8 @@
 import { NextResponse } from 'next/server';
 import { getAuthenticatedUser, adminSupabase } from '@/lib/auth-server';
 import { recordAuditLog } from '@/lib/audit-logger';
-import { sendFreeSms, buildPawnReceiptSms, getSmsGatewayConfig } from '@/lib/sms';
-import { normalizeBranchId, getBranchSearchTerms, isNationalId, normalizeNationalId, formatBranchScopedId, formatBranchScopedBillNo, stripBranchPrefix, extractNumericBillNo, isSameNumericBill, generateUniqueOrderTag } from '@/lib/branch-mapping';
+import { sendFreeSms, buildPawnReceiptSms, getSmsGatewayConfig, SendSmsResult } from '@/lib/sms';
+import { normalizeBranchId, getBranchName, getBranchSearchTerms, isNationalId, normalizeNationalId, formatBranchScopedId, formatBranchScopedBillNo, stripBranchPrefix, extractNumericBillNo, isSameNumericBill, generateUniqueOrderTag } from '@/lib/branch-mapping';
 import { invalidateBranchInventoryCache } from '@/lib/redis';
 import { invalidateClientsCache } from '@/app/api/clients/route';
 import { getSriLankaDate } from '@/lib/date-utils';
@@ -313,7 +313,7 @@ export async function POST(request: Request) {
     }
 
     const body = await request.json();
-    const { clientId, clientName, customerName, phone: clientPhone, address: clientAddress, description, appraisedValue, trueValue, disbursedAmount, branchId, createdByUserId, billNo, weight, weightGrams, weightMg, interestRate, periodMonths, itemType, items, date, airWeightPhoto, waterWeightPhoto, waterWeight, specificGravity, estimatedKarat, unique_tag, uniqueTag } = body;
+    const { clientId, clientName, customerName, phone: clientPhone, address: clientAddress, description, appraisedValue, trueValue, disbursedAmount, branchId, createdByUserId, billNo, weight, weightGrams, weightMg, interestRate, periodMonths, itemType, items, date, airWeightPhoto, waterWeightPhoto, waterWeight, specificGravity, estimatedKarat, unique_tag, uniqueTag, isDamaged, damageNotes, damagePhoto } = body;
 
     if (!clientId || !disbursedAmount || !billNo || String(billNo).trim() === '') {
       return NextResponse.json({ error: 'Missing required fields: Customer, Disbursed Amount, and Bill Number (billNo)' }, { status: 400 });
@@ -607,11 +607,18 @@ export async function POST(request: Request) {
       ? rawProvidedTag.toUpperCase()
       : generateUniqueOrderTag(targetBranchId, effectiveNic, scopedBillNo || billNo);
 
+    // Format description with damage remark if marked damaged
+    let finalDescription = description || `${finalPeriodMonths}M Pawn Ticket`;
+    if (isDamaged && !finalDescription.includes('[DAMAGED')) {
+      const damageRemark = damageNotes && String(damageNotes).trim() ? `: ${String(damageNotes).trim()}` : '';
+      finalDescription = `${finalDescription} [DAMAGED${damageRemark}]`;
+    }
+
     // 2. Insert pawn ticket into DB
     const pawnPayload: any = {
       id: pawnId,
       client_id: targetClientId,
-      description: description || `${finalPeriodMonths}M Pawn Ticket`,
+      description: finalDescription,
       appraised_value: finalAppraised,
       disbursed_amount: finalDisbursed,
       branch_id: targetBranchId,
@@ -652,6 +659,41 @@ export async function POST(request: Request) {
         }]);
       } catch (evalErr) {
         console.warn("Could not insert evaluation photos for bill:", evalErr);
+      }
+    }
+
+    // Record Damaged Item Photo linked to the bill number (store under both scoped and clean bill targets)
+    if (targetBill && isDamaged && damagePhoto) {
+      try {
+        const damagePayloads: any[] = [{
+          air_weight: finalWeightGrams > 0 ? finalWeightGrams : (finalWeightMg > 0 ? finalWeightMg / 1000 : 0),
+          water_weight: 0,
+          specific_gravity: 0,
+          estimated_karat: damageNotes ? `DAMAGED: ${damageNotes.slice(0, 50)}` : 'DAMAGED',
+          asking_amount: finalDisbursed,
+          true_value: finalAppraised,
+          status: `BILL:${targetBill}:DAMAGED`,
+          air_weight_photo_url: damagePhoto,
+          water_weight_photo_url: null,
+        }];
+
+        const cleanB = stripBranchPrefix(targetBill).trim();
+        if (cleanB && cleanB !== targetBill) {
+          damagePayloads.push({
+            air_weight: finalWeightGrams > 0 ? finalWeightGrams : (finalWeightMg > 0 ? finalWeightMg / 1000 : 0),
+            water_weight: 0,
+            specific_gravity: 0,
+            estimated_karat: damageNotes ? `DAMAGED: ${damageNotes.slice(0, 50)}` : 'DAMAGED',
+            asking_amount: finalDisbursed,
+            true_value: finalAppraised,
+            status: `BILL:${cleanB}:DAMAGED`,
+            air_weight_photo_url: damagePhoto,
+            water_weight_photo_url: null,
+          });
+        }
+        await adminSupabase.from('rejected_evaluations').insert(damagePayloads);
+      } catch (damageErr) {
+        console.warn("Could not insert damage photo for bill:", damageErr);
       }
     }
 
@@ -921,6 +963,7 @@ export async function POST(request: Request) {
     }
 
     // 6. Dispatch Free SMS Receipt via Android SIM Gateway
+    let smsResult: SendSmsResult | null = null;
     const targetPhone = clientPhone || fullClientObj?.phone;
     if (targetPhone) {
       try {
@@ -931,9 +974,10 @@ export async function POST(request: Request) {
           customerName: cName,
           ticketNo: ticketDisplay,
           amount: finalDisbursed,
+          branchName: getBranchName(targetBranchId),
           customTemplate: smsConfig.templates?.RECEIPT,
         });
-        await sendFreeSms({
+        smsResult = await sendFreeSms({
           phone: targetPhone,
           message: smsMessage,
           ticketNo: ticketDisplay,
@@ -954,6 +998,14 @@ export async function POST(request: Request) {
     }
     newPawn.items = Array.isArray(items) ? items : [];
     newPawn.weight = finalWeightGrams || (finalWeightMg / 1000) || 0;
+    if (smsResult) {
+      newPawn.sms = {
+        status: smsResult.status,
+        success: smsResult.success,
+        notice: smsResult.notice,
+        error: smsResult.error,
+      };
+    }
 
     return NextResponse.json(newPawn, { status: 201 });
   } catch (error: any) {

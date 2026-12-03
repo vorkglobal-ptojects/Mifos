@@ -58,6 +58,7 @@ import { TsplAdapter } from "@/lib/bluetooth/TsplAdapter";
 import { EscPosAdapter } from "@/lib/bluetooth/EscPosAdapter";
 import { normalizeBranchId, getBranchSearchTerms, stripBranchPrefix, CANONICAL_BRANCHES, extractNumericBillNo, isSameNumericBill } from "@/lib/branch-mapping";
 import { getAuthHeaders } from "@/lib/getAuthHeaders";
+import { fetchWithAuthRefresh } from "@/lib/auth-fetch";
 import { getSriLankaDate } from "@/lib/date-utils";
 import ChangeRequestModal from "@/components/ChangeRequestModal";
 import {
@@ -70,6 +71,41 @@ import {
 const ITEM_TYPES = GOLD_ITEM_CATALOG;
 const VALID_STOCK_CODES = new Set(ITEM_TYPES.map(it => it.code));
 const normalizeItemToken = normalizeGoldItemToken;
+
+const normalizeInterestBillNo = (billNo?: string | null): string =>
+  stripBranchPrefix(billNo || "").trim().toUpperCase().replace(/\s+/g, " ");
+
+const matchesStockInterestRecord = (
+  interest: any,
+  billNo?: string | null,
+  branchStr?: string | null,
+  itemId?: string | null,
+  fallbackBranch?: string | null
+): boolean => {
+  if (!interest) return false;
+  if (interest.item_id && itemId && interest.item_id === itemId) {
+    return true;
+  }
+  if (interest.item_id && itemId && interest.item_id !== itemId) {
+    return false;
+  }
+  const normTargetBill = normalizeInterestBillNo(billNo);
+  if (!normTargetBill || normalizeInterestBillNo(interest.bill_no) !== normTargetBill) {
+    return false;
+  }
+  const iBranch = normalizeBranchId(interest.branch || "");
+  const rawBranch = (branchStr || "").trim().toUpperCase();
+  const resolvedTargetBranch =
+    rawBranch && rawBranch !== "OLD" && rawBranch !== "ALL"
+      ? normalizeBranchId(rawBranch)
+      : fallbackBranch && fallbackBranch !== "ALL" && fallbackBranch !== "OLD"
+        ? normalizeBranchId(fallbackBranch)
+        : "";
+  if (iBranch && resolvedTargetBranch) {
+    return iBranch === resolvedTargetBranch;
+  }
+  return rawBranch === "OLD" && (!resolvedTargetBranch || resolvedTargetBranch === "ALL");
+};
 
 // Helper to compress item type codes into short format (e.g., EAR, EAR, EAR -> EAR3, or 18C-PP, 18C-PP -> 18C-PP2)
 const compressItemTypeString = (str: string): string => {
@@ -600,29 +636,59 @@ function EndOfDayContent() {
   // Stock Interests Form States
   const [stockInterests, setStockInterests] = useState<any[]>([]);
   const [showAddInterestModal, setShowAddInterestModal] = useState(false);
-  const [interestDate, setInterestDate] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [interestDate, setInterestDate] = useState<string>(getSriLankaDate());
   const [interestValue, setInterestValue] = useState<string>("");
   const [interestBranch, setInterestBranch] = useState<string>("HQ");
   const [interestItemId, setInterestItemId] = useState<string>("");
   const [interestNotes, setInterestNotes] = useState<string>("");
   const [isSubmittingInterest, setIsSubmittingInterest] = useState(false);
 
+  const resolveValidInterestBranch = (rawCandidate?: string | null): string => {
+    const clean = (rawCandidate || "").trim().toUpperCase();
+    if (clean && clean !== "OLD" && clean !== "ALL") {
+      return normalizeBranchId(clean);
+    }
+    if (selectedBranch && selectedBranch !== "ALL" && selectedBranch !== "OLD") {
+      return normalizeBranchId(selectedBranch);
+    }
+    const userBranch = (currentUser?.branchId || "").trim().toUpperCase();
+    if (userBranch && userBranch !== "ALL" && userBranch !== "OLD") {
+      return normalizeBranchId(userBranch);
+    }
+    return "HQ";
+  };
+
   const fetchStockInterests = async () => {
+    const userBranch = currentUser?.branchId ? normalizeBranchId(currentUser.branchId) : "";
+    const isGlobalUser = currentUser?.role === "ADMIN" || currentUser?.role === "AUDITOR" || userBranch === "HQ";
+    const branchParam = !isGlobalUser
+      ? userBranch
+      : selectedBranch && selectedBranch !== "ALL" && selectedBranch !== "OLD"
+        ? normalizeBranchId(selectedBranch)
+        : "";
+    const endpoint = branchParam
+      ? `/api/stock/interest?branch=${encodeURIComponent(branchParam)}`
+      : "/api/stock/interest";
+
     let remoteRecords: any[] = [];
+    let remoteFetchOk = false;
     try {
-      const res = await fetch('/api/stock/interest', { headers: getAuthHeaders() });
+      const res = await fetchWithAuthRefresh(endpoint, { cache: "no-store" });
       if (res.ok) {
         const json = await res.json();
         if (json.data && Array.isArray(json.data)) {
           remoteRecords = json.data;
+          remoteFetchOk = true;
         }
+      } else {
+        console.warn("[StockInterests GET] HTTP error:", res.status);
       }
     } catch (e) {
       console.error("Failed to fetch stock interests:", e);
     }
 
-    // Merge with any local interest entries stored in browser localStorage
-    const local = localStorage.getItem('local_stock_interests');
+    // Read only genuine unsynced offline records from localStorage (prevents deleted DB records from resurrecting)
+    const local = localStorage.getItem("local_stock_interests");
     let localRecords: any[] = [];
     if (local) {
       try {
@@ -630,85 +696,119 @@ function EndOfDayContent() {
         if (Array.isArray(parsed)) {
           localRecords = parsed;
         }
-      } catch (e) {}
+      } catch {}
     }
 
-    // Combine remote + local deduplicated by id / key
+    const pendingOffline = localRecords.filter(
+      (loc) => loc && (loc._offlinePending === true || String(loc.id || "").startsWith("loc_"))
+    );
+
+    // Combine server truth + still-pending offline entries (or full local fallback only if offline/server unreachable)
     const map = new Map<string, any>();
-    remoteRecords.forEach(r => {
-      if (r) {
-        const key = r.id || `${r.bill_no}_${r.branch}_${r.date}_${r.interest_value}`;
-        map.set(key, r);
-      }
-    });
-    localRecords.forEach(r => {
-      if (r) {
-        const key = r.id || `${r.bill_no}_${r.branch}_${r.date}_${r.interest_value}`;
+    if (remoteFetchOk) {
+      remoteRecords.forEach((r) => {
+        if (r) {
+          const key = r.id || `${normalizeInterestBillNo(r.bill_no)}_${normalizeBranchId(r.branch)}_${r.date}_${r.interest_value}`;
+          map.set(key, r);
+        }
+      });
+      pendingOffline.forEach((r) => {
+        const key = r.id || `${normalizeInterestBillNo(r.bill_no)}_${normalizeBranchId(r.branch)}_${r.date}_${r.interest_value}`;
         if (!map.has(key)) {
           map.set(key, r);
         }
-      }
-    });
-
-    const combined = Array.from(map.values());
-    if (combined.length > 0) {
-      setStockInterests(combined);
-      localStorage.setItem('local_stock_interests', JSON.stringify(combined));
+      });
+    } else {
+      localRecords.forEach((r) => {
+        if (r) {
+          const key = r.id || `${normalizeInterestBillNo(r.bill_no)}_${normalizeBranchId(r.branch)}_${r.date}_${r.interest_value}`;
+          if (!map.has(key)) {
+            map.set(key, r);
+          }
+        }
+      });
     }
 
-    // Auto-Sync to Cloud: If the tablet/browser has local interest records that are not in remote database,
-    // automatically sync them to the server so they become visible to all tellers and devices.
-    if (localRecords.length > 0) {
-      const unsynced = localRecords.filter(loc => {
+    const combined = Array.from(map.values());
+    setStockInterests(combined);
+    if (remoteFetchOk) {
+      localStorage.setItem("local_stock_interests", JSON.stringify(combined));
+    }
+
+    // Auto-Sync ONLY genuine offline pending entries when server is reachable
+    if (remoteFetchOk && pendingOffline.length > 0) {
+      const unsynced = pendingOffline.filter((loc) => {
         if (!loc || !loc.bill_no || !loc.interest_value) return false;
-        return !remoteRecords.some(rem => 
-          rem.id === loc.id || 
-          ((rem.bill_no || '').trim().toUpperCase() === (loc.bill_no || '').trim().toUpperCase() &&
-           (rem.branch || '').trim().toUpperCase() === (loc.branch || '').trim().toUpperCase() &&
-           rem.date === loc.date &&
-           parseFloat(rem.interest_value) === parseFloat(loc.interest_value))
+        return !remoteRecords.some(
+          (rem) =>
+            rem.id === loc.id ||
+            (normalizeInterestBillNo(rem.bill_no) === normalizeInterestBillNo(loc.bill_no) &&
+              normalizeBranchId(rem.branch) === normalizeBranchId(loc.branch) &&
+              rem.date === loc.date &&
+              parseFloat(rem.interest_value) === parseFloat(loc.interest_value))
         );
       });
 
       if (unsynced.length > 0) {
-        console.log(`[Auto-Sync] Syncing ${unsynced.length} tablet interest records to cloud...`);
-        toast.info(`Syncing ${unsynced.length} offline interest payment(s) from this tablet to Cloud...`);
-        Promise.all(unsynced.map(item => 
-          fetch('/api/stock/interest', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-            body: JSON.stringify(item)
-          }).catch(e => console.warn('[Auto-Sync] Failed for item:', item, e))
-        )).then(() => {
-          console.log('[Auto-Sync] Local interest records successfully synced to cloud.');
-          toast.success(`Successfully restored ${unsynced.length} interest payments to Database!`);
-          fetch('/api/stock/interest', { headers: getAuthHeaders() })
-            .then(r => r.json())
-            .then(json => {
-              if (json && json.data && Array.isArray(json.data)) {
-                setStockInterests(json.data);
-                localStorage.setItem('local_stock_interests', JSON.stringify(json.data));
-              }
-            }).catch(() => {});
-        });
+        let syncedCount = 0;
+        let failedCount = 0;
+        const stillFailed: any[] = [];
+        for (const item of unsynced) {
+          try {
+            const payloadToSync = {
+              bill_no: item.bill_no,
+              item_id: item.item_id,
+              date: item.date || getSriLankaDate(),
+              interest_value: item.interest_value,
+              branch: resolveValidInterestBranch(item.branch),
+              notes: item.notes || "",
+            };
+            const syncRes = await fetchWithAuthRefresh("/api/stock/interest", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payloadToSync),
+            });
+            const syncJson = await syncRes.json().catch(() => null);
+            if (syncRes.ok && syncJson?.success) {
+              syncedCount++;
+            } else {
+              failedCount++;
+              stillFailed.push({ ...item, _offlinePending: true, _syncError: syncJson?.error || `HTTP ${syncRes.status}` });
+            }
+          } catch {
+            failedCount++;
+            stillFailed.push(item);
+          }
+        }
+
+        if (syncedCount > 0) {
+          toast.success(`Synced ${syncedCount} offline interest payment(s) to Database!`);
+        }
+        if (failedCount > 0) {
+          toast.error(`${failedCount} pending offline interest entry/entries failed to sync. Please review before retrying.`);
+        }
+
+        try {
+          const freshRes = await fetchWithAuthRefresh(endpoint, { cache: "no-store" });
+          const freshJson = freshRes.ok ? await freshRes.json() : null;
+          const freshRemote = Array.isArray(freshJson?.data) ? freshJson.data : remoteRecords;
+          const nextCombined = [...freshRemote, ...stillFailed];
+          setStockInterests(nextCombined);
+          localStorage.setItem("local_stock_interests", JSON.stringify(nextCombined));
+        } catch {}
       }
     }
   };
 
-  useEffect(() => {
-    fetchStockInterests();
-  }, []);
-
   const openAddInterestModal = (billNoStr: string, branchStr?: string, itemId?: string) => {
-    setInterestDate(new Date().toISOString().split('T')[0]);
+    setInterestDate(getSriLankaDate());
     setInterestValue("");
-    const targetBranch = normalizeBranchId(
-      branchStr ||
-      selectedStockItemForCustomerView?.branch_id ||
-      selectedBranchForCustomerView ||
-      (selectedBranch !== 'ALL' ? selectedBranch : null) ||
-      currentUser?.branchId ||
-      "HQ"
+    const targetBranch = resolveValidInterestBranch(
+      branchStr && branchStr !== "OLD"
+        ? branchStr
+        : selectedStockItemForCustomerView?.branch_id && selectedStockItemForCustomerView.branch_id !== "OLD"
+          ? selectedStockItemForCustomerView.branch_id
+          : selectedBranchForCustomerView
     );
     setInterestBranch(targetBranch);
     setInterestItemId(itemId || selectedStockItemForCustomerView?.id || "");
@@ -717,35 +817,45 @@ function EndOfDayContent() {
   };
 
   const buildInterestReceiptPayload = (entry: any) => {
-    const billNo = entry.bill_no || selectedBillForCustomerView || 'N/A';
-    const branchCode = normalizeBranchId(entry.branch || selectedStockItemForCustomerView?.branch_id || selectedBranchForCustomerView || currentUser?.branchId || 'HQ');
-    const bObj = CANONICAL_BRANCHES.find(b => b.id === branchCode);
+    const billNo = entry.bill_no || selectedBillForCustomerView || "N/A";
+    const branchCode = resolveValidInterestBranch(
+      entry.branch || selectedStockItemForCustomerView?.branch_id || selectedBranchForCustomerView
+    );
+    const bObj = CANONICAL_BRANCHES.find((b) => b.id === branchCode);
     const branchDisplay = bObj ? `${bObj.name} (${branchCode})` : branchCode;
     const customer = getCustomerForBill(billNo, branchCode);
-    const itemObj = selectedStockItemForCustomerView || stockItems.find((it: any) => (it.bill_no || '').trim().toUpperCase() === billNo.trim().toUpperCase());
-    const principal = parseFloat(String(itemObj?.price || itemObj?.disbursed_amount || itemObj?.appraised_value || '0')) || 0;
-    const weight = itemObj?.weight ? `${itemObj.weight} mg` : 'N/A';
-    const article = itemObj?.item_type || itemObj?.description || 'Pawned Gold Articles';
-    const billInterests = stockInterests.filter(i => (i.bill_no || '').trim().toUpperCase() === billNo.trim().toUpperCase());
+    const itemObj =
+      selectedStockItemForCustomerView ||
+      stockItems.find(
+        (it: any) =>
+          normalizeInterestBillNo(it.bill_no) === normalizeInterestBillNo(billNo) &&
+          normalizeBranchId(it.branch_id || it.branch || "") === branchCode
+      );
+    const principal = parseFloat(String(itemObj?.price || itemObj?.disbursed_amount || itemObj?.appraised_value || "0")) || 0;
+    const weight = itemObj?.weight ? `${itemObj.weight} mg` : "N/A";
+    const article = itemObj?.item_type || itemObj?.description || "Pawned Gold Articles";
+    const billInterests = stockInterests.filter((i) =>
+      matchesStockInterestRecord(i, billNo, branchCode, entry.item_id || itemObj?.id, currentUser?.branchId)
+    );
     const totalPaid = billInterests.reduce((sum, r) => sum + (parseFloat(String(r.interest_value)) || 0), 0);
 
     return {
       receiptNo: String(entry.id || `REC-${Date.now().toString().slice(-6)}`).slice(0, 12).toUpperCase(),
       billNo,
-      date: entry.date || new Date().toISOString().split('T')[0],
-      customerName: customer?.name || 'Customer',
-      customerNic: customer?.nic || 'N/A',
-      customerPhone: customer?.tp || 'N/A',
-      customerAddress: customer?.address || 'Sri Lanka',
+      date: entry.date || getSriLankaDate(),
+      customerName: customer?.name || "Customer",
+      customerNic: customer?.nic || "N/A",
+      customerPhone: customer?.tp || "N/A",
+      customerAddress: customer?.address || "Sri Lanka",
       principal,
       articleDescription: article,
       weight,
-      interestPaid: parseFloat(String(entry.interest_value || '0')) || 0,
-      paidPeriod: entry.notes || 'Pawn Interest Payment',
-      paymentMode: 'CASH',
+      interestPaid: parseFloat(String(entry.interest_value || "0")) || 0,
+      paidPeriod: entry.notes || "Pawn Interest Payment",
+      paymentMode: "CASH",
       branch: branchDisplay,
-      cashier: currentUser?.name || currentUser?.email || 'Staff',
-      totalPaidToDate: Math.max(totalPaid, parseFloat(String(entry.interest_value || '0')) || 0)
+      cashier: currentUser?.name || currentUser?.email || "Staff",
+      totalPaidToDate: Math.max(totalPaid, parseFloat(String(entry.interest_value || "0")) || 0)
     };
   };
 
@@ -913,17 +1023,26 @@ function EndOfDayContent() {
     }
 
     setIsSubmittingInterest(true);
-    const targetBranch = normalizeBranchId(
-      interestBranch || 
-      selectedStockItemForCustomerView?.branch_id ||
-      selectedBranchForCustomerView || 
-      currentUser?.branchId || 
-      "DMT"
+    const targetBranch = resolveValidInterestBranch(
+      interestBranch && interestBranch !== 'OLD'
+        ? interestBranch
+        : (selectedStockItemForCustomerView?.branch_id && selectedStockItemForCustomerView.branch_id !== 'OLD'
+            ? selectedStockItemForCustomerView.branch_id
+            : selectedBranchForCustomerView)
     );
+    if (!targetBranch || targetBranch === 'ALL' || targetBranch === 'OLD') {
+      toast.error('Please select a valid branch before recording interest.');
+      if (btTransport) {
+        btTransport.disconnect().catch(() => {});
+      }
+      setIsSubmittingInterest(false);
+      return;
+    }
+
     const newEntry = {
-      bill_no: selectedBillForCustomerView,
+      bill_no: stripBranchPrefix(selectedBillForCustomerView).trim() || selectedBillForCustomerView.trim(),
       item_id: interestItemId || selectedStockItemForCustomerView?.id || undefined,
-      date: interestDate,
+      date: interestDate || getSriLankaDate(),
       interest_value: val,
       branch: targetBranch,
       notes: interestNotes,
@@ -931,32 +1050,52 @@ function EndOfDayContent() {
     };
 
     try {
-      const res = await fetch('/api/stock/interest', {
+      const res = await fetchWithAuthRefresh('/api/stock/interest', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(newEntry)
       });
       let json: any = null;
       try {
         json = await res.json();
       } catch {}
-      const savedEntry = (json && json.data) ? json.data : { ...newEntry, id: 'loc_' + Date.now() };
 
-      // Update state and localStorage IMMEDIATELY so it never shows 0 or disappears
+      if (!res.ok || !json?.success || !json?.data) {
+        const errMsg = json?.error || `Failed to save interest (HTTP ${res.status}).`;
+        toast.error(errMsg);
+        if (btTransport) {
+          btTransport.disconnect().catch(() => {});
+        }
+        return;
+      }
+
+      const savedEntry = json.data;
       setStockInterests(prev => {
         const updated = [savedEntry, ...prev.filter(i => i.id !== savedEntry.id)];
-        localStorage.setItem('local_stock_interests', JSON.stringify(updated));
+        try {
+          localStorage.setItem('local_stock_interests', JSON.stringify(updated));
+        } catch {}
         return updated;
       });
 
-      if (res.ok && json?.success) {
-        toast.success(`Interest of LKR ${val.toLocaleString()} added for bill ${selectedBillForCustomerView} (${targetBranch})!`);
+      if (json.isDuplicate) {
+        toast.info(`Interest entry of LKR ${val.toLocaleString()} already recorded for bill ${savedEntry.bill_no} (${targetBranch}).`);
       } else {
-        toast.success(`Interest of LKR ${val.toLocaleString()} saved for ${targetBranch}!`);
+        toast.success(`Interest of LKR ${val.toLocaleString()} added for bill ${savedEntry.bill_no} (${targetBranch})!`);
       }
+      if (json.sms && ['FAILED', 'QUEUED', 'NOT_CONFIGURED', 'INVALID_PHONE'].includes(json.sms.status)) {
+        toast.warning(`Interest saved, SMS ${json.sms.status}`, {
+          description: json.sms.error || json.sms.notice || 'Check SMS Gateway settings or customer mobile number.',
+        });
+      }
+
       setShowAddInterestModal(false);
       setInterestValue("");
       setInterestNotes("");
+
+      if (activeTab === 'matrix') {
+        fetchDailyMatrix(matrixDate, matrixBranch);
+      }
 
       if (printMode === 'BT' && btTransport) {
         await handlePrintInterestBluetooth(savedEntry, btTransport);
@@ -964,13 +1103,28 @@ function EndOfDayContent() {
         handlePrintInterestBrowser(savedEntry);
       }
     } catch (err: any) {
-      const localEntry = { ...newEntry, id: 'loc_' + Date.now() };
+      const isNetworkOffline =
+        (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+        err instanceof TypeError ||
+        /failed to fetch|networkerror|network request failed|load failed/i.test(err?.message || '');
+
+      if (!isNetworkOffline) {
+        toast.error(err?.message || 'Failed to record interest payment.');
+        if (btTransport) {
+          btTransport.disconnect().catch(() => {});
+        }
+        return;
+      }
+
+      const localEntry = { ...newEntry, id: 'loc_' + Date.now(), _offlinePending: true };
       setStockInterests(prev => {
         const updated = [localEntry, ...prev.filter(i => i.id !== localEntry.id)];
-        localStorage.setItem('local_stock_interests', JSON.stringify(updated));
+        try {
+          localStorage.setItem('local_stock_interests', JSON.stringify(updated));
+        } catch {}
         return updated;
       });
-      toast.success(`Interest of LKR ${val.toLocaleString()} saved!`);
+      toast.warning(`Offline: Interest of LKR ${val.toLocaleString()} saved locally and will auto-sync when online.`);
       setShowAddInterestModal(false);
       setInterestValue("");
       setInterestNotes("");
@@ -985,24 +1139,38 @@ function EndOfDayContent() {
   };
 
   const handleDeleteInterest = async (id: string) => {
+    const targetEntry = stockInterests.find(i => i.id === id);
+    const entryBranch = resolveValidInterestBranch(targetEntry?.branch || selectedBranchForCustomerView);
     if (currentUser?.role === 'TELLER') {
       setStockChangeModal({
         isOpen: true,
         entityType: 'INTEREST',
         actionType: 'VOID_INTEREST',
         entityId: String(id),
-        referenceNo: `INT-${id}`,
-        branchId: selectedBranch || 'HQ',
-        currentData: { id }
+        referenceNo: targetEntry?.bill_no ? `${targetEntry.bill_no} (${id})` : `INT-${id}`,
+        branchId: entryBranch,
+        currentData: targetEntry || { id }
       });
       return;
     }
-    try {
-      await fetch(`/api/stock/interest?id=${id}`, { method: 'DELETE', headers: getAuthHeaders() });
-    } catch (e) {}
+    if (!String(id).startsWith('loc_')) {
+      try {
+        const res = await fetchWithAuthRefresh(`/api/stock/interest?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+        const json = await res.json().catch(() => null);
+        if (!res.ok || !json?.success) {
+          toast.error(json?.error || `Failed to remove interest entry (HTTP ${res.status}).`);
+          return;
+        }
+      } catch (e: any) {
+        toast.error(e?.message || 'Network error while removing interest entry.');
+        return;
+      }
+    }
     setStockInterests(prev => {
       const updated = prev.filter(i => i.id !== id);
-      localStorage.setItem('local_stock_interests', JSON.stringify(updated));
+      try {
+        localStorage.setItem('local_stock_interests', JSON.stringify(updated));
+      } catch {}
       return updated;
     });
     toast.success("Interest entry removed.");
@@ -1083,7 +1251,7 @@ function EndOfDayContent() {
   };
 
   // Stock Daily Matrix State & Handlers
-  const [matrixDate, setMatrixDate] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [matrixDate, setMatrixDate] = useState<string>(getSriLankaDate());
   const [matrixBranch, setMatrixBranch] = useState<string>("ALL");
   const [matrixCategoryFilter, setMatrixCategoryFilter] = useState<string>("ALL");
   const [matrixResponse, setMatrixResponse] = useState<any>(null);
@@ -1110,13 +1278,9 @@ function EndOfDayContent() {
     setIsForceRefreshing(true);
     const toastId = toast.loading("Invalidating inventory cache...");
     try {
-      const token = localStorage.getItem('auth_token') || '';
-      const res = await fetch('/api/stock/cache/invalidate', {
+      const res = await fetchWithAuthRefresh('/api/stock/cache/invalidate', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           branch: targetBranch || selectedBranch || 'ALL',
           date: targetDate || matrixDate
@@ -1132,7 +1296,7 @@ function EndOfDayContent() {
       // Fresh reload from PostgreSQL
       await fetchDailyMatrix(matrixDate, matrixBranch);
       if (activeTab === 'stock') {
-        await loadStockData();
+        await Promise.all([loadStockData(), fetchStockInterests()]);
       }
     } catch (err: any) {
       console.error("Force refresh error:", err);
@@ -1145,12 +1309,13 @@ function EndOfDayContent() {
   const fetchDailyMatrix = async (dDate = matrixDate, dBranch = matrixBranch) => {
     setLoadingMatrix(true);
     try {
-      const res = await fetch(`/api/stock/daily-matrix?date=${dDate}&branch=${dBranch}`, {
-        headers: getAuthHeaders()
-      });
+      const res = await fetchWithAuthRefresh(`/api/stock/daily-matrix?date=${dDate}&branch=${dBranch}`);
       if (res.ok) {
         const json = await res.json();
         setMatrixResponse(json);
+      } else {
+        const json = await res.json().catch(() => null);
+        toast.error(json?.error || `Failed to load Daily Matrix (HTTP ${res.status})`);
       }
     } catch (err) {
       console.error("Failed to fetch daily matrix:", err);
@@ -1178,9 +1343,9 @@ function EndOfDayContent() {
     if (!editingMatrixItem) return;
     setIsSubmittingEditMatrix(true);
     try {
-      const res = await fetch('/api/stock/daily-matrix/item', {
+      const res = await fetchWithAuthRefresh('/api/stock/daily-matrix/item', {
         method: 'PUT',
-        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           id: editingMatrixItem.id,
           category: editingMatrixItem.category,
@@ -1217,9 +1382,8 @@ function EndOfDayContent() {
     if (!deletingMatrixItem) return;
     setIsDeletingMatrixItem(true);
     try {
-      const res = await fetch(`/api/stock/daily-matrix/item?id=${deletingMatrixItem.id}&category=${deletingMatrixItem.category}`, {
-        method: 'DELETE',
-        headers: getAuthHeaders()
+      const res = await fetchWithAuthRefresh(`/api/stock/daily-matrix/item?id=${deletingMatrixItem.id}&category=${deletingMatrixItem.category}`, {
+        method: 'DELETE'
       });
       const json = await res.json();
       if (res.ok && json.success) {
@@ -1340,7 +1504,9 @@ function EndOfDayContent() {
         
         if (u.role !== 'ADMIN') {
           const uBranch = normalizeBranchId(u.branchId || '');
-          setSelectedBranch(uBranch && uBranch !== 'HQ' ? uBranch : 'ALL');
+          const scoped = uBranch && uBranch !== 'HQ' ? uBranch : 'ALL';
+          setSelectedBranch(scoped);
+          setMatrixBranch(scoped);
         }
       } catch (e) {
         console.error(e);
@@ -1401,9 +1567,9 @@ function EndOfDayContent() {
     }
   }, [showAddModal]);
 
-  // Default dates to today on mount
+  // Default dates to today (Sri Lanka Standard Time) on mount
   useEffect(() => {
-    const today = new Date().toISOString().split('T')[0];
+    const today = getSriLankaDate();
     setDate(today);
     setWithdrawalDate(today);
     try {
@@ -1431,13 +1597,16 @@ function EndOfDayContent() {
       // 1. Primary: Server-side API endpoint (secure, bypasses client RLS drops, supports fast branch indexing)
       try {
         const effectiveBranch = activeBranch && activeBranch !== 'ALL' ? activeBranch : '';
-        const headers = getAuthHeaders(effectiveBranch ? { 'x-branch-id': effectiveBranch } : undefined);
         const apiBranch = activeBranch || (currentUser?.role === 'ADMIN' ? 'ALL' : (currentUser?.branchId || 'ALL'));
         const queryParams = new URLSearchParams({
           branch: apiBranch,
           search: searchQuery.trim(),
         });
-        const res = await fetch(`/api/stock?${queryParams.toString()}`, { headers });
+        const res = await fetchWithAuthRefresh(
+          `/api/stock?${queryParams.toString()}`,
+          {},
+          effectiveBranch ? { 'x-branch-id': effectiveBranch } : undefined
+        );
         if (res.ok) {
           const json = await res.json();
           if (json.items && Array.isArray(json.items)) {
@@ -1675,13 +1844,19 @@ function EndOfDayContent() {
     }
   };
 
-  // Load stock when tab, branch or search query changes (wait until currentUser hydrates to avoid race loading ALL)
+  // Load stock & interest entries when tab, branch or search query changes (wait until currentUser hydrates)
   useEffect(() => {
     if (activeTab === 'stock' && currentUser) {
       loadStockData();
       loadOldStockData();
     }
   }, [activeTab, selectedBranch, currentUser, searchQuery]);
+
+  useEffect(() => {
+    if (currentUser && (activeTab === 'stock' || activeTab === 'matrix')) {
+      fetchStockInterests();
+    }
+  }, [activeTab, selectedBranch, currentUser]);
 
   // Load customer registry only when tab or branch filter changes
   useEffect(() => {
@@ -1696,7 +1871,7 @@ function EndOfDayContent() {
     setBillPrefix(null);
     setPrice("");
     setWeight("");
-    setDate(new Date().toISOString().split('T')[0]);
+    setDate(getSriLankaDate());
     setSelectedItems([]);
     setSelectedAddBranch(selectedBranch !== 'ALL' ? selectedBranch : "");
     setIsEditingActive(false);
@@ -3211,6 +3386,7 @@ function EndOfDayContent() {
                         await handleForceRefreshInventory(selectedBranch || 'ALL');
                       } else {
                         loadStockData();
+                        fetchStockInterests();
                         fetchDailyMatrix();
                       }
                     }}
@@ -3415,28 +3591,20 @@ function EndOfDayContent() {
                               <span className="w-1.5 h-1.5 bg-blue-600 rounded-full inline-block" title="Customer Linked" />
                             )}
                             {(() => {
-                              const itemBranch = normalizeBranchId(item.branch_id || item.branch || currentUser?.branchId || '');
-                              const bInts = stockInterests.filter(i => {
-                                // 1. Direct item ID match if available
-                                if (i.item_id && item.id && i.item_id === item.id) {
-                                  return true;
-                                }
-                                // 2. Bill number match
-                                const billMatches = (i.bill_no || '').trim().toUpperCase() === (item.bill_no || '').trim().toUpperCase();
-                                if (!billMatches) return false;
-
-                                // If this interest record was explicitly assigned to another item, do not cross-apply
-                                if (i.item_id && item.id && i.item_id !== item.id) {
-                                  return false;
-                                }
-
-                                // 3. Strict branch isolation: interest branch MUST match this stock item's branch
-                                const iBranch = normalizeBranchId(i.branch || '');
-                                if (iBranch && itemBranch) {
-                                  return iBranch === itemBranch;
-                                }
-                                return false;
-                              });
+                              const fallbackBranch =
+                                selectedBranch && selectedBranch !== 'ALL' && selectedBranch !== 'OLD'
+                                  ? selectedBranch
+                                  : currentUser?.branchId || '';
+                              const bInts = stockInterests.filter(i =>
+                                matchesStockInterestRecord(
+                                  i,
+                                  item.bill_no,
+                                  item.branch_id || item.branch,
+                                  item.id,
+                                  fallbackBranch
+                                )
+                              );
+                              const itemBranch = resolveValidInterestBranch(item.branch_id || item.branch);
                               const sumInt = bInts.reduce((sum, x) => sum + (parseFloat(x.interest_value) || 0), 0);
                               if (sumInt > 0) {
                                 return (
@@ -3617,23 +3785,15 @@ function EndOfDayContent() {
                 <select
                   value={matrixBranch}
                   onChange={(e) => setMatrixBranch(e.target.value)}
-                  className="h-10 px-3 border border-slate-200 rounded-xl font-bold text-slate-800 text-xs bg-white cursor-pointer"
+                  disabled={Boolean(currentUser && currentUser.role !== 'ADMIN' && currentUser.role !== 'AUDITOR' && normalizeBranchId(currentUser.branchId) !== 'HQ')}
+                  className="h-10 px-3 border border-slate-200 rounded-xl font-bold text-slate-800 text-xs bg-white cursor-pointer disabled:bg-slate-50 disabled:cursor-not-allowed"
                 >
                   <option value="ALL">All Branches</option>
-                  <option value="DMT">Dematagoda (DMT)</option>
-                  <option value="KIR">Kiribathgoda (KIR)</option>
-                  <option value="BRL">Borella (BRL)</option>
-                  <option value="DHW">Dehiwala (DHW)</option>
-                  <option value="HMG">Homagama (HMG)</option>
-                  <option value="KDW">Kadawatha (KDW)</option>
-                  <option value="KOT">Kotikawatta (KOT)</option>
-                  <option value="KTW">Kottawa (KTW)</option>
-                  <option value="PND">Panadura (PND)</option>
-                  <option value="W2">Wattala 2 (W2)</option>
-                  <option value="W3">Wattala 3 (W3)</option>
-                  <option value="W4">Wattala 4 (W4)</option>
-                  <option value="KHT">Kahathuduwa (KHT)</option>
-                  <option value="HQ">Head Office (HQ)</option>
+                  {CANONICAL_BRANCHES.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name} ({b.id})
+                    </option>
+                  ))}
                 </select>
               </div>
 
@@ -4521,36 +4681,25 @@ function EndOfDayContent() {
 
                       {/* Recorded Interest Section */}
                       {(() => {
-                        const targetBranch = normalizeBranchId(
+                        const rawBranch =
                           selectedStockItemForCustomerView?.branch_id ||
-                          selectedBranchForCustomerView || 
-                          (selectedBranch !== 'ALL' ? selectedBranch : '') || 
-                          currentUser?.branchId || 
-                          ''
-                        );
+                          selectedBranchForCustomerView ||
+                          '';
+                        const fallbackBranch =
+                          selectedBranch !== 'ALL' && selectedBranch !== 'OLD'
+                            ? selectedBranch
+                            : currentUser?.branchId || '';
                         const currentItemId = selectedStockItemForCustomerView?.id;
 
-                        const billInterests = stockInterests.filter(i => {
-                          // 1. Direct item ID match
-                          if (i.item_id && currentItemId && i.item_id === currentItemId) {
-                            return true;
-                          }
-                          // 2. Bill number match
-                          const billMatches = (i.bill_no || '').trim().toUpperCase() === (selectedBillForCustomerView || '').trim().toUpperCase();
-                          if (!billMatches) return false;
-
-                          // If this interest record belongs to another item ID, do not cross-apply
-                          if (i.item_id && currentItemId && i.item_id !== currentItemId) {
-                            return false;
-                          }
-
-                          // 3. Strict branch isolation
-                          const iBranch = normalizeBranchId(i.branch || '');
-                          if (iBranch && targetBranch) {
-                            return iBranch === targetBranch;
-                          }
-                          return false;
-                        });
+                        const billInterests = stockInterests.filter(i =>
+                          matchesStockInterestRecord(
+                            i,
+                            selectedBillForCustomerView,
+                            rawBranch,
+                            currentItemId,
+                            fallbackBranch
+                          )
+                        );
                         const totalBillInterest = billInterests.reduce((sum, item) => sum + (parseFloat(item.interest_value) || 0), 0);
                         return (
                           <div className="mt-4 pt-4 border-t border-slate-200/60 space-y-2.5">
@@ -4573,8 +4722,13 @@ function EndOfDayContent() {
                                   <div key={item.id || idx} className="flex items-center justify-between bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-700 shadow-sm">
                                     <div className="flex items-center gap-2">
                                       <span className="bg-emerald-100 text-emerald-800 text-[10px] font-black px-1.5 py-0.5 rounded">
-                                        {item.branch || 'DMT'}
+                                        {item.branch || 'HQ'}
                                       </span>
+                                      {item._offlinePending && (
+                                        <span className="bg-amber-100 text-amber-800 border border-amber-300 text-[9px] font-black px-1.5 py-0.5 rounded" title={item._syncError || 'Pending cloud sync'}>
+                                          Pending Sync
+                                        </span>
+                                      )}
                                       <span className="text-slate-500 font-semibold text-[11px]">{item.date}</span>
                                       <span className="text-slate-900 font-black">LKR {Number(item.interest_value || 0).toLocaleString()}</span>
                                     </div>
@@ -4716,36 +4870,25 @@ function EndOfDayContent() {
 
                       {/* Recorded Interest Section */}
                       {(() => {
-                        const targetBranch = normalizeBranchId(
+                        const rawBranch =
                           selectedStockItemForCustomerView?.branch_id ||
-                          selectedBranchForCustomerView || 
-                          (selectedBranch !== 'ALL' ? selectedBranch : '') || 
-                          currentUser?.branchId || 
-                          ''
-                        );
+                          selectedBranchForCustomerView ||
+                          '';
+                        const fallbackBranch =
+                          selectedBranch !== 'ALL' && selectedBranch !== 'OLD'
+                            ? selectedBranch
+                            : currentUser?.branchId || '';
                         const currentItemId = selectedStockItemForCustomerView?.id;
 
-                        const billInterests = stockInterests.filter(i => {
-                          // 1. Direct item ID match
-                          if (i.item_id && currentItemId && i.item_id === currentItemId) {
-                            return true;
-                          }
-                          // 2. Bill number match
-                          const billMatches = (i.bill_no || '').trim().toUpperCase() === (selectedBillForCustomerView || '').trim().toUpperCase();
-                          if (!billMatches) return false;
-
-                          // If this interest record belongs to another item ID, do not cross-apply
-                          if (i.item_id && currentItemId && i.item_id !== currentItemId) {
-                            return false;
-                          }
-
-                          // 3. Strict branch isolation
-                          const iBranch = normalizeBranchId(i.branch || '');
-                          if (iBranch && targetBranch) {
-                            return iBranch === targetBranch;
-                          }
-                          return false;
-                        });
+                        const billInterests = stockInterests.filter(i =>
+                          matchesStockInterestRecord(
+                            i,
+                            selectedBillForCustomerView,
+                            rawBranch,
+                            currentItemId,
+                            fallbackBranch
+                          )
+                        );
                         const totalBillInterest = billInterests.reduce((sum, item) => sum + (parseFloat(item.interest_value) || 0), 0);
                         return (
                           <div className="mt-4 pt-4 border-t border-slate-200/60 text-left space-y-2.5">
@@ -4768,8 +4911,13 @@ function EndOfDayContent() {
                                   <div key={item.id || idx} className="flex items-center justify-between bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-700 shadow-sm">
                                     <div className="flex items-center gap-2">
                                       <span className="bg-emerald-100 text-emerald-800 text-[10px] font-black px-1.5 py-0.5 rounded">
-                                        {item.branch || 'DMT'}
+                                        {item.branch || 'HQ'}
                                       </span>
+                                      {item._offlinePending && (
+                                        <span className="bg-amber-100 text-amber-800 border border-amber-300 text-[9px] font-black px-1.5 py-0.5 rounded" title={item._syncError || 'Pending cloud sync'}>
+                                          Pending Sync
+                                        </span>
+                                      )}
                                       <span className="text-slate-500 font-semibold text-[11px]">{item.date}</span>
                                       <span className="text-slate-900 font-black">LKR {Number(item.interest_value || 0).toLocaleString()}</span>
                                     </div>
@@ -5102,20 +5250,11 @@ function EndOfDayContent() {
                     onChange={(e) => setInterestBranch(e.target.value)}
                     className="h-10 border border-slate-200 rounded-xl font-bold text-slate-800 text-xs px-3 bg-white w-full focus:outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer"
                   >
-                    <option value="DMT">Dematagoda (DMT)</option>
-                    <option value="KIR">Kiribathgoda (KIR)</option>
-                    <option value="BRL">Borella (BRL)</option>
-                    <option value="DHW">Dehiwala (DHW)</option>
-                    <option value="HMG">Homagama (HMG)</option>
-                    <option value="KDW">Kadawatha (KDW)</option>
-                    <option value="KOT">Kotikawatta (KOT)</option>
-                    <option value="KTW">Kottawa (KTW)</option>
-                    <option value="PND">Panadura (PND)</option>
-                    <option value="W2">Wattala 2 (W2)</option>
-                    <option value="W3">Wattala 3 (W3)</option>
-                    <option value="W4">Wattala 4 (W4)</option>
-                    <option value="KHT">Kahathuduwa (KHT)</option>
-                    <option value="HQ">Head Office (HQ)</option>
+                    {CANONICAL_BRANCHES.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name} ({b.id})
+                      </option>
+                    ))}
                   </select>
                 )}
               </div>
@@ -5222,22 +5361,14 @@ function EndOfDayContent() {
                 <select
                   value={editMatrixBranch}
                   onChange={(e) => setEditMatrixBranch(e.target.value)}
-                  className="h-10 border border-slate-200 rounded-xl font-bold text-slate-800 text-xs px-3 bg-white w-full focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                  disabled={Boolean(currentUser && currentUser.role !== 'ADMIN' && normalizeBranchId(currentUser.branchId) !== 'HQ')}
+                  className="h-10 border border-slate-200 rounded-xl font-bold text-slate-800 text-xs px-3 bg-white w-full focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer disabled:bg-slate-50 disabled:cursor-not-allowed"
                 >
-                  <option value="DMT">Dematagoda (DMT)</option>
-                  <option value="KIR">Kiribathgoda (KIR)</option>
-                  <option value="BRL">Borella (BRL)</option>
-                  <option value="DHW">Dehiwala (DHW)</option>
-                  <option value="HMG">Homagama (HMG)</option>
-                  <option value="KDW">Kadawatha (KDW)</option>
-                  <option value="KOT">Kotikawatta (KOT)</option>
-                  <option value="KTW">Kottawa (KTW)</option>
-                  <option value="PND">Panadura (PND)</option>
-                  <option value="W2">Wattala 2 (W2)</option>
-                  <option value="W3">Wattala 3 (W3)</option>
-                  <option value="W4">Wattala 4 (W4)</option>
-                  <option value="KHT">Kahathuduwa (KHT)</option>
-                  <option value="HQ">Head Office (HQ)</option>
+                  {CANONICAL_BRANCHES.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name} ({b.id})
+                    </option>
+                  ))}
                 </select>
               </div>
 

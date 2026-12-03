@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getAuthenticatedUser, adminSupabase } from '@/lib/auth-server';
-import { normalizeBranchId } from '@/lib/branch-mapping';
+import { getBranchSearchTerms, normalizeBranchId } from '@/lib/branch-mapping';
 import { buildInventoryCacheKey, getInventoryCache, setInventoryCache } from '@/lib/redis';
 import { getSriLankaDate } from '@/lib/date-utils';
 
@@ -22,7 +22,11 @@ export async function GET(req: Request) {
       effectiveBranch = session.branchId;
     }
 
-    const canonicalBranch = (effectiveBranch || 'ALL').trim().toUpperCase();
+    const canonicalBranch =
+      effectiveBranch && effectiveBranch.trim() !== '' && effectiveBranch.trim().toUpperCase() !== 'ALL'
+        ? normalizeBranchId(effectiveBranch)
+        : 'ALL';
+    const branchTerms = canonicalBranch !== 'ALL' ? getBranchSearchTerms(canonicalBranch) : null;
     const cacheKey = buildInventoryCacheKey(canonicalBranch, dateParam);
 
     // 0. Check Redis Cache First
@@ -40,34 +44,52 @@ export async function GET(req: Request) {
       return NextResponse.json({ error: 'Supabase client not initialized' }, { status: 500 });
     }
 
-    // 1. Fetch Interest Entries from stock_interests
-    let interestItems: any[] = [];
+    // 1. Fetch Interest Entries from stock_interests (paginated + branch-alias safe)
+    const interestItems: any[] = [];
+    let interestErrored = false;
     try {
-      let interestQuery = adminSupabase.from('stock_interests').select('*').eq('date', dateParam);
-      if (effectiveBranch && effectiveBranch.toUpperCase() !== 'ALL') {
-        interestQuery = interestQuery.ilike('branch', effectiveBranch);
+      let intPage = 0;
+      const intPageSize = 1000;
+      while (true) {
+        let interestQuery = adminSupabase
+          .from('stock_interests')
+          .select('*')
+          .eq('date', dateParam)
+          .range(intPage * intPageSize, (intPage + 1) * intPageSize - 1);
+        if (branchTerms) {
+          interestQuery = interestQuery.in('branch', branchTerms);
+        }
+        const { data, error } = await interestQuery;
+        if (error) {
+          interestErrored = true;
+          break;
+        }
+        if (!data || data.length === 0) break;
+        interestItems.push(...data);
+        if (data.length < intPageSize) break;
+        intPage++;
       }
-      const { data, error } = await interestQuery;
-      if (!error && data && data.length > 0) {
-        interestItems = data;
-      }
-    } catch (e) {}
+    } catch (e) {
+      interestErrored = true;
+    }
 
-    // Cloud Fallback: If stock_interests is missing or empty, fetch from audit_logs
-    if (interestItems.length === 0) {
+    // Cloud Fallback ONLY if stock_interests table query errored (avoid resurrecting deleted entries when count is 0)
+    if (interestErrored) {
       try {
         let auditQuery = adminSupabase
           .from('audit_logs')
           .select('details')
           .eq('action', 'RECORD_STOCK_INTEREST');
-        if (effectiveBranch && effectiveBranch.toUpperCase() !== 'ALL') {
-          auditQuery = auditQuery.ilike('branch_id', effectiveBranch);
+        if (branchTerms) {
+          auditQuery = auditQuery.in('branch_id', branchTerms);
         }
         const { data: auditData } = await auditQuery;
         if (auditData && Array.isArray(auditData)) {
-          interestItems = auditData
-            .map((a: any) => a.details)
-            .filter((d: any) => d && (!dateParam || d.date === dateParam));
+          interestItems.push(
+            ...auditData
+              .map((a: any) => a.details)
+              .filter((d: any) => d && (!dateParam || d.date === dateParam))
+          );
         }
       } catch (e) {}
     }
@@ -78,8 +100,8 @@ export async function GET(req: Request) {
     if (dateParam) {
       ledgersQuery = ledgersQuery.eq('ledger_date', dateParam);
     }
-    if (effectiveBranch && effectiveBranch.toUpperCase() !== 'ALL') {
-      ledgersQuery = ledgersQuery.ilike('branch_id', effectiveBranch);
+    if (branchTerms) {
+      ledgersQuery = ledgersQuery.in('branch_id', branchTerms);
     }
     const { data: matchingLedgers } = await ledgersQuery;
 
@@ -122,7 +144,7 @@ export async function GET(req: Request) {
         const txBranch = tx.daily_ledgers?.branch_id || tx.branch_id || '';
 
         const dateMatch = !dateParam || txDate === dateParam;
-        const branchMatch = !branchParam || branchParam.toUpperCase() === 'ALL' || txBranch.toUpperCase() === branchParam.toUpperCase();
+        const branchMatch = canonicalBranch === 'ALL' || normalizeBranchId(txBranch) === canonicalBranch;
 
         if (dateMatch && branchMatch) {
           // F / S charges
@@ -167,8 +189,8 @@ export async function GET(req: Request) {
         .select('*')
         .range(from, to);
 
-      if (branchParam && branchParam.toUpperCase() !== 'ALL') {
-        stockQuery = stockQuery.ilike('branch_id', branchParam);
+      if (branchTerms) {
+        stockQuery = stockQuery.in('branch_id', branchTerms);
       }
 
       const { data: pageData, error: stockErr } = await stockQuery;
@@ -241,7 +263,7 @@ export async function GET(req: Request) {
 
     const responsePayload = {
       date: dateParam,
-      branch: branchParam || 'ALL',
+      branch: canonicalBranch,
       summary: {
         total_fs: totalFs,
         total_interest: totalInterest,
